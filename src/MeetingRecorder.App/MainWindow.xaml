@@ -1150,7 +1150,7 @@
                                                 Height="34"
                                                 Margin="0,0,10,0"
                                                 Click="ReviewMeetingCleanupSuggestionsButton_OnClick"
-                                                Content="Review Protected Changes" />
+                                                Content="View suggestions" />
                                         <Button x:Name="RetryFailedSafeMeetingCleanupButton"
                                                 Width="168"
                                                 Height="34"
@@ -2112,7 +2112,62 @@
                                         AutomationProperties.Name="Close meeting activity and review" />
                                 <ScrollViewer VerticalScrollBarVisibility="Auto"
                                               HorizontalScrollBarVisibility="Disabled">
-                                    <StackPanel x:Name="MeetingsToolsContent" />
+                                    <StackPanel x:Name="MeetingsToolsContent">
+                                        <TextBlock FontSize="18" FontWeight="SemiBold" Text="Needs attention" />
+                                        <TextBlock x:Name="MeetingAttentionStatusTextBlock" Margin="0,6,0,0"
+                                                   Foreground="{StaticResource AppMutedTextBrush}" TextWrapping="Wrap"
+                                                   Text="Checking meeting activity..." />
+                                        <Button x:Name="RefreshMeetingAttentionButton" Margin="0,8,0,0"
+                                                HorizontalAlignment="Left" Content="Refresh status"
+                                                Visibility="Collapsed" Click="RefreshMeetingsButton_OnClick" />
+                                        <TextBlock Margin="0,10,0,3" Text="Search attention items" />
+                                        <TextBox x:Name="MeetingAttentionSearchTextBox" Height="32"
+                                                 AutomationProperties.Name="Search attention items"
+                                                 TextChanged="MeetingAttentionSearchTextBox_OnTextChanged" />
+                                        <DataGrid x:Name="MeetingAttentionDataGrid" Margin="0,12,0,0" Height="280"
+                                                  AutoGenerateColumns="False" CanUserAddRows="False" IsReadOnly="True"
+                                                  SelectionMode="Single" HeadersVisibility="Column" RowHeaderWidth="0"
+                                                  ScrollViewer.HorizontalScrollBarVisibility="Auto"
+                                                  AutomationProperties.Name="Items needing attention"
+                                                  SelectionChanged="MeetingAttentionDataGrid_OnSelectionChanged">
+                                            <DataGrid.Columns>
+                                                <DataGridTextColumn Header="Meeting" Binding="{Binding Meeting}" Width="140">
+                                                    <DataGridTextColumn.ElementStyle><Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap" /><Setter Property="Margin" Value="4" /></Style></DataGridTextColumn.ElementStyle>
+                                                </DataGridTextColumn>
+                                                <DataGridTextColumn Header="What needs attention" Binding="{Binding Reason}" Width="240">
+                                                    <DataGridTextColumn.ElementStyle><Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap" /><Setter Property="Margin" Value="4" /></Style></DataGridTextColumn.ElementStyle>
+                                                </DataGridTextColumn>
+                                                <DataGridTextColumn Header="Evidence" Binding="{Binding Evidence}" Width="170">
+                                                    <DataGridTextColumn.ElementStyle><Style TargetType="TextBlock"><Setter Property="TextWrapping" Value="Wrap" /><Setter Property="Margin" Value="4" /></Style></DataGridTextColumn.ElementStyle>
+                                                </DataGridTextColumn>
+                                            </DataGrid.Columns>
+                                        </DataGrid>
+                                        <WrapPanel Margin="0,10,0,0">
+                                            <Button x:Name="OpenMeetingAttentionButton" MinWidth="130" Height="34" Margin="0,0,8,8"
+                                                    Content="Open item" Click="OpenMeetingAttentionButton_OnClick" />
+                                            <Button x:Name="AcknowledgeMeetingAttentionButton" MinWidth="155" Height="34" Margin="0,0,8,8"
+                                                    Content="Acknowledge unknown" Click="AcknowledgeMeetingAttentionButton_OnClick" />
+                                        </WrapPanel>
+                                        <TextBlock x:Name="MeetingAttentionActionStatusTextBlock" TextWrapping="Wrap"
+                                                   Foreground="{StaticResource AppMutedTextBrush}" />
+                                        <Expander x:Name="MeetingsOtherActivityExpander" Margin="0,16,0,0"
+                                                  Header="Automatic work, suggestions, and history">
+                                            <StackPanel x:Name="MeetingsToolsMoreContent" Margin="0,10,0,0">
+                                                <Expander Header="Acknowledged records with unknown outcomes" Margin="0,0,0,12">
+                                                    <DataGrid x:Name="AcknowledgedAttentionDataGrid" Margin="0,8,0,0" Height="160"
+                                                              AutoGenerateColumns="False" CanUserAddRows="False" IsReadOnly="True"
+                                                              HeadersVisibility="Column" RowHeaderWidth="0"
+                                                              AutomationProperties.Name="Acknowledged records with unknown outcomes">
+                                                        <DataGrid.Columns>
+                                                            <DataGridTextColumn Header="Meeting" Binding="{Binding Meeting}" Width="140" />
+                                                            <DataGridTextColumn Header="Outcome" Binding="{Binding Reason}" Width="240" />
+                                                            <DataGridTextColumn Header="Evidence" Binding="{Binding Evidence}" Width="170" />
+                                                        </DataGrid.Columns>
+                                                    </DataGrid>
+                                                </Expander>
+                                            </StackPanel>
+                                        </Expander>
+                                    </StackPanel>
                                 </ScrollViewer>
                             </DockPanel>
                         </Border>

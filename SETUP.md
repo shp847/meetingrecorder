@@ -620,6 +620,20 @@ Archive output is user-recoverable. A manual archive writes a local receipt only
 
 The Meetings tab prioritizes the meeting list, with search and filters above it and a compact selection command strip below. Queue status, folder links, import review, and cleanup are in activity and review. Single-meeting reading and maintenance open in one owned detail window.
 
+`Activity and review` opens items that need your decision. Select an item to
+review its meeting or suggestion; search narrows the list and shows both the
+matching and total counts. Automatic work, optional suggestions, and history
+are under the separate activity section. Some older records cannot be linked to
+a meeting. You can acknowledge an unknown outcome after reviewing its evidence;
+the record remains in history and returns to attention if new evidence appears.
+
+Smart Cleanup retries older failed transcripts only when source audio and the
+local Whisper model pass readiness checks. It preserves the previous failure
+record and original audio, and does not overwrite an existing published
+transcript. High-confidence protected cleanup requires verified recovery copies
+and unchanged inputs; uncertain results need review. Recording pauses automatic
+preparation, and transient safe failures have bounded retries.
+
 Meetings workspace behavior:
 
 - all meetings are shown newest first by default; `View options` provides saved grouping and sorting

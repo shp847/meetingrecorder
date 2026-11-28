@@ -6,6 +6,39 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class FilePublishServiceTests
 {
     [Fact]
+    public async Task AutomaticRecovery_DoesNotOverwriteAnExistingTranscriptOrMarker()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        var audio = Path.Combine(root, "audio");
+        var transcripts = Path.Combine(root, "transcripts");
+        var sidecars = ArtifactPathBuilder.BuildTranscriptSidecarRoot(transcripts);
+        Directory.CreateDirectory(audio);
+        Directory.CreateDirectory(sidecars);
+        var existing = Path.Combine(transcripts, "meeting.md");
+        var marker = Path.Combine(sidecars, "meeting.ready");
+        await File.WriteAllTextAsync(existing, "user-edited transcript");
+        await File.WriteAllTextAsync(marker, "original marker");
+        var service = new FilePublishService();
+
+        await Assert.ThrowsAsync<IOException>(() => service.PublishAsync("unused.wav", "unused.md", "unused.json",
+            audio, transcripts, "meeting", protectExisting: true));
+        Assert.Equal("user-edited transcript", await File.ReadAllTextAsync(existing));
+        Assert.Equal("original marker", await File.ReadAllTextAsync(marker));
+    }
+
+    [Fact]
+    public async Task AutomaticRecovery_DoesNotOverwriteExistingAudio()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var existing = Path.Combine(root, "meeting.wav");
+        await File.WriteAllTextAsync(existing, "original audio");
+        var result = await new FilePublishService().PublishAudioAsync("unrelated-source.wav", root, "meeting", protectExisting: true);
+        Assert.Equal(existing, result);
+        Assert.Equal("original audio", await File.ReadAllTextAsync(existing));
+    }
+
+    [Fact]
     public async Task PublishEnrichment_PreservesExistingSummaryInBothTranscriptFiles()
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));

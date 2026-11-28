@@ -32,7 +32,9 @@ internal static class MeetingLibraryStatusResolver
             return new("Processing", MeetingViewWorkState.Processing);
         if (meeting.ManifestState == SessionState.Queued || cleanup.Any(item => item.State == CleanupWorkState.Queued))
             return new("Queued", MeetingViewWorkState.Queued);
-        if (meeting.ManifestState == SessionState.Failed)
+        if (meeting.ManifestState == SessionState.Failed &&
+            !(meeting.TranscriptionStage == StageExecutionState.Failed &&
+              meeting.PublishedTranscript == MeetingRecommendationAvailability.Available))
             return new("Needs attention", MeetingViewWorkState.Failed);
 
         var hasAudio = !string.IsNullOrWhiteSpace(meeting.AudioPath);

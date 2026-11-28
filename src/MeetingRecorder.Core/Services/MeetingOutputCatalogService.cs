@@ -1716,7 +1716,10 @@ public sealed class MeetingOutputCatalogService
                 manifestInfo?.CaptureTimeline,
                 manifestInfo?.LoopbackCaptureSegments,
                 hasSuspiciousSpeakerLabels,
-                manifestInfo?.Origin);
+                manifestInfo?.Origin,
+                ResolveRecoverySource(record, manifestInfo),
+                manifestInfo?.TranscriptionStage,
+                ResolvePublishedTranscript(record, manifestInfo));
         }
 
         var fallbackTimestamp = record.AudioPath is not null
@@ -1743,7 +1746,30 @@ public sealed class MeetingOutputCatalogService
             manifestInfo?.CaptureTimeline,
             manifestInfo?.LoopbackCaptureSegments,
             hasSuspiciousSpeakerLabels,
-            manifestInfo?.Origin);
+            manifestInfo?.Origin,
+            ResolveRecoverySource(record, manifestInfo),
+            manifestInfo?.TranscriptionStage,
+            ResolvePublishedTranscript(record, manifestInfo));
+    }
+
+    private static MeetingRecommendationAvailability ResolvePublishedTranscript(MeetingOutputMutableRecord record, ManifestInfo? manifestInfo) =>
+        manifestInfo?.State == SessionState.Failed
+            ? MeetingPublishedTranscriptInspector.Inspect(record.MarkdownPath, record.JsonPath, record.ReadyMarkerPath)
+            : MeetingRecommendationAvailability.Unknown;
+
+    private static MeetingRecommendationAvailability ResolveRecoverySource(MeetingOutputMutableRecord record, ManifestInfo? manifestInfo)
+    {
+        if (manifestInfo is not null)
+        {
+            if (manifestInfo.State == SessionState.Failed) return manifestInfo.RecoverySource;
+            if (string.IsNullOrWhiteSpace(record.MarkdownPath) && string.IsNullOrWhiteSpace(record.JsonPath))
+                return manifestInfo.IsImportedSource ? MeetingRecommendationAvailability.Unknown :
+                    MeetingRecoverySourceInspector.InspectPaths(manifestInfo.ProcessorSourcePaths);
+            return MeetingRecommendationAvailability.Unknown;
+        }
+        return string.IsNullOrWhiteSpace(record.MarkdownPath) && string.IsNullOrWhiteSpace(record.JsonPath)
+            ? MeetingRecoverySourceInspector.Inspect(record.AudioPath, null)
+            : MeetingRecommendationAvailability.Unknown;
     }
 
     private static SessionState? ResolveManifestState(MeetingOutputMutableRecord record, ManifestInfo? manifestInfo)
@@ -1812,7 +1838,12 @@ public sealed class MeetingOutputCatalogService
                     manifest.CaptureTimeline,
                     manifest.LoopbackCaptureSegments,
                     manifest.ImportedSourceAudio is not null,
-                    MeetingOriginResolver.Resolve(manifest));
+                    MeetingOriginResolver.Resolve(manifest),
+                    manifest.TranscriptionStatus.State,
+                    manifest.State == SessionState.Failed
+                        ? MeetingRecoverySourceInspector.Inspect(null, manifest)
+                        : MeetingRecommendationAvailability.Unknown,
+                    MeetingRecoverySourceInspector.GetProcessorSourcePaths(null, manifest));
                 if (!infoByStem.TryGetValue(stem, out var existing) || ShouldReplaceManifestInfo(existing, candidate))
                 {
                     infoByStem[stem] = candidate;
@@ -3630,7 +3661,10 @@ public sealed class MeetingOutputCatalogService
         IReadOnlyList<CaptureTimelineEntry> CaptureTimeline,
         IReadOnlyList<LoopbackCaptureSegment> LoopbackCaptureSegments,
         bool IsImportedSource,
-        MeetingOrigin Origin);
+        MeetingOrigin Origin,
+        StageExecutionState TranscriptionStage,
+        MeetingRecommendationAvailability RecoverySource,
+        string?[] ProcessorSourcePaths);
 
     private sealed record JsonTranscriptMetadata(
         string? Title,
@@ -3735,7 +3769,10 @@ public sealed record MeetingOutputRecord(
     IReadOnlyList<CaptureTimelineEntry>? CaptureTimeline = null,
     IReadOnlyList<LoopbackCaptureSegment>? LoopbackCaptureSegments = null,
     bool HasSuspiciousSpeakerLabels = false,
-    MeetingOrigin? Origin = null);
+    MeetingOrigin? Origin = null,
+    MeetingRecommendationAvailability RecoverySource = MeetingRecommendationAvailability.Unknown,
+    StageExecutionState? TranscriptionStage = null,
+    MeetingRecommendationAvailability PublishedTranscript = MeetingRecommendationAvailability.Unknown);
 
 public sealed record MergedMeetingResult(
     string ManifestPath,

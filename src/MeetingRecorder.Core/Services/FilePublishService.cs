@@ -13,13 +13,14 @@ public sealed class FilePublishService
         string sourceAudioPath,
         string destinationAudioDir,
         string stem,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool protectExisting = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Directory.CreateDirectory(destinationAudioDir);
 
         var audioDestination = Path.Combine(destinationAudioDir, $"{stem}.wav");
-        if (string.Equals(
+        if (protectExisting && File.Exists(audioDestination) || string.Equals(
                 Path.GetFullPath(sourceAudioPath),
                 Path.GetFullPath(audioDestination),
                 StringComparison.OrdinalIgnoreCase))
@@ -27,7 +28,7 @@ public sealed class FilePublishService
             return Task.FromResult(audioDestination);
         }
 
-        PublishSpeechOptimizedAudio(sourceAudioPath, audioDestination, cancellationToken);
+        PublishSpeechOptimizedAudio(sourceAudioPath, audioDestination, cancellationToken, overwrite: !protectExisting);
         return Task.FromResult(audioDestination);
     }
 
@@ -38,35 +39,42 @@ public sealed class FilePublishService
         string destinationAudioDir,
         string destinationTranscriptDir,
         string stem,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool protectExisting = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Directory.CreateDirectory(destinationTranscriptDir);
         var sidecarTranscriptDir = ArtifactPathBuilder.BuildTranscriptSidecarRoot(destinationTranscriptDir);
         Directory.CreateDirectory(sidecarTranscriptDir);
 
-        var audioDestination = PublishAudioAsync(finalAudioPath, destinationAudioDir, stem, cancellationToken)
-            .GetAwaiter()
-            .GetResult();
         var markdownDestination = Path.Combine(destinationTranscriptDir, $"{stem}{Path.GetExtension(markdownPath)}");
         var jsonDestination = Path.Combine(sidecarTranscriptDir, $"{stem}{Path.GetExtension(jsonPath)}");
         var readyDestination = Path.Combine(sidecarTranscriptDir, $"{stem}.ready");
+        if (protectExisting && (File.Exists(markdownDestination) || File.Exists(jsonDestination) || File.Exists(readyDestination)))
+            throw new IOException("Existing transcript artifacts must be reviewed before automatic recovery.");
+
+        var audioDestination = PublishAudioAsync(finalAudioPath, destinationAudioDir, stem, cancellationToken, protectExisting)
+            .GetAwaiter()
+            .GetResult();
 
         // A ready marker is the reader-visible completion contract. Remove any
         // prior marker before changing a current run's artifacts, then create
         // it only after every replacement has promoted successfully.
-        PreservePriorSummary(markdownDestination, markdownPath, jsonDestination, jsonPath);
-        PreservePriorSegmentAttributionOverrides(jsonDestination, jsonPath);
-        DeleteIfPresent(readyDestination);
-        PublishFile(markdownPath, markdownDestination, cancellationToken);
-        PublishFile(jsonPath, jsonDestination, cancellationToken);
+        if (!protectExisting)
+        {
+            PreservePriorSummary(markdownDestination, markdownPath, jsonDestination, jsonPath);
+            PreservePriorSegmentAttributionOverrides(jsonDestination, jsonPath);
+            DeleteIfPresent(readyDestination);
+        }
+        PublishFile(markdownPath, markdownDestination, cancellationToken, overwrite: !protectExisting);
+        PublishFile(jsonPath, jsonDestination, cancellationToken, overwrite: !protectExisting);
 
         if (!File.Exists(audioDestination) || !File.Exists(markdownDestination) || !File.Exists(jsonDestination))
         {
             throw new IOException("Not all required artifacts were published successfully.");
         }
 
-        WriteReadyMarker(readyDestination, cancellationToken);
+        WriteReadyMarker(readyDestination, cancellationToken, overwrite: !protectExisting);
 
         return Task.FromResult(new PublishedArtifactSet(
             audioDestination,
@@ -152,7 +160,7 @@ public sealed class FilePublishService
         File.WriteAllText(newMarkdownPath, newMarkdown[..prefixEnd] + oldMarkdown[start..end] + newMarkdown[newTranscript..]);
     }
 
-    private static void PublishFile(string sourcePath, string destinationPath, CancellationToken cancellationToken)
+    private static void PublishFile(string sourcePath, string destinationPath, CancellationToken cancellationToken, bool overwrite = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -160,7 +168,7 @@ public sealed class FilePublishService
         try
         {
             File.Copy(sourcePath, tempPath, overwrite: false);
-            File.Move(tempPath, destinationPath, overwrite: true);
+            File.Move(tempPath, destinationPath, overwrite);
         }
         finally
         {
@@ -301,14 +309,14 @@ public sealed class FilePublishService
         }
     }
 
-    private static void WriteReadyMarker(string readyDestination, CancellationToken cancellationToken)
+    private static void WriteReadyMarker(string readyDestination, CancellationToken cancellationToken, bool overwrite = true)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var temporaryMarker = $"{readyDestination}.{Guid.NewGuid():N}.tmp";
         try
         {
             File.WriteAllText(temporaryMarker, "ready");
-            File.Move(temporaryMarker, readyDestination, overwrite: true);
+            File.Move(temporaryMarker, readyDestination, overwrite);
         }
         finally
         {
@@ -316,7 +324,7 @@ public sealed class FilePublishService
         }
     }
 
-    private void PublishSpeechOptimizedAudio(string sourcePath, string destinationPath, CancellationToken cancellationToken)
+    private void PublishSpeechOptimizedAudio(string sourcePath, string destinationPath, CancellationToken cancellationToken, bool overwrite)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -339,7 +347,7 @@ public sealed class FilePublishService
                 }
             }
 
-            File.Move(tempPath, destinationPath, overwrite: true);
+            File.Move(tempPath, destinationPath, overwrite);
         }
         finally
         {

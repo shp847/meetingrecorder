@@ -16,6 +16,17 @@ internal static class CleanupRecommendationReadiness
             ? recommendation.RelatedStems.Distinct(StringComparer.OrdinalIgnoreCase).ToArray()
             : [recommendation.PrimaryStem];
         var meetings = stems.Select(stem => records.GetValueOrDefault(stem)).ToArray();
+        if (recommendation.Action == MeetingCleanupAction.RegenerateTranscript && meetings.Length == 1 && meetings[0] is { } missingTranscript)
+        {
+            var safe = missingTranscript.RecoverySource == MeetingRecommendationAvailability.Available &&
+                string.IsNullOrWhiteSpace(missingTranscript.MarkdownPath) && string.IsNullOrWhiteSpace(missingTranscript.JsonPath) &&
+                string.IsNullOrWhiteSpace(missingTranscript.ReadyMarkerPath);
+            return safe ? recommendation : recommendation with
+            {
+                CanApplyAutomatically = false,
+                Description = "Transcript recovery needs review because the source or existing output has not been verified.",
+            };
+        }
         var canRecover = meetings.Length > 0 && meetings.All(meeting => meeting is not null &&
             new[] { meeting.AudioPath, meeting.MarkdownPath, meeting.JsonPath, meeting.ReadyMarkerPath }
                 .All(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path) &&

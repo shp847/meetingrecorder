@@ -268,6 +268,13 @@ internal sealed class ProcessingQueueService : IDisposable
         return EnqueueAsync(manifestPath, ProcessingWorkPriority.Normal, cancellationToken);
     }
 
+    internal bool ContainsManifestWork(string manifestPath)
+    {
+        lock (_processSyncRoot)
+            return _queuedManifestEntries.Any(entry => string.Equals(entry.ManifestPath, manifestPath, StringComparison.OrdinalIgnoreCase)) ||
+                _reservedManifestPaths.Contains(manifestPath) || _activeItemStatesByManifestPath.ContainsKey(manifestPath);
+    }
+
     public async Task EnqueueAsync(
         string manifestPath,
         ProcessingWorkPriority priority = ProcessingWorkPriority.Normal,

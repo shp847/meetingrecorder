@@ -84,7 +84,7 @@ internal static class PublishedSessionWorkCleanupService
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (manifest.State != SessionState.Published)
+        if (manifest.State != SessionState.Published || manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true)
         {
             return PublishedSessionWorkCleanupResult.Empty;
         }

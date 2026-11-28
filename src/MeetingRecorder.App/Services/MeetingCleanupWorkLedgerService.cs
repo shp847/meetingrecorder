@@ -1,4 +1,6 @@
 using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text;
 using MeetingRecorder.Core.Domain;
 using MeetingRecorder.Core.Services;
 
@@ -13,6 +15,7 @@ internal enum CleanupWorkState
     ManualReview = 4,
     Failed = 5,
     Retired = 6,
+    AcknowledgedUnknown = 7,
 }
 
 internal sealed record CleanupWorkLedgerEntry(
@@ -27,7 +30,8 @@ internal sealed record CleanupWorkLedgerEntry(
     int AutomaticRetryCount = 0,
     bool RecoveryVerified = false,
     string? FailureInputRevision = null,
-    bool PublishedRecoveryAttempted = false);
+    bool PublishedRecoveryAttempted = false,
+    string? AcknowledgedEvidenceRevision = null);
 
 internal sealed record CleanupWorkLedgerDocument(IReadOnlyList<CleanupWorkLedgerEntry> Entries);
 
@@ -36,6 +40,7 @@ internal sealed record CleanupWorkLedgerDocument(IReadOnlyList<CleanupWorkLedger
 /// </summary>
 internal sealed class MeetingCleanupWorkLedgerService
 {
+    internal const string UnreadableLedgerFingerprint = "system:cleanup-history-unavailable";
     private static readonly JsonSerializerOptions SerializerOptions = new()
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
@@ -43,12 +48,15 @@ internal sealed class MeetingCleanupWorkLedgerService
     };
 
     private readonly string _path;
+    private readonly Func<MeetingSessionManifest, bool>? _verifyPublishedTranscript;
     private readonly object _gate = new();
     private Dictionary<string, CleanupWorkLedgerEntry>? _entries;
+    private bool _loadFailed;
 
-    public MeetingCleanupWorkLedgerService(string? path = null)
+    public MeetingCleanupWorkLedgerService(string? path = null, Func<MeetingSessionManifest, bool>? verifyPublishedTranscript = null)
     {
         _path = path ?? Path.Combine(AppDataPaths.GetManagedAppRootForCurrentContext(), "cache", "meeting-cleanup-work-ledger-v1.json");
+        _verifyPublishedTranscript = verifyPublishedTranscript;
     }
 
     public IReadOnlyList<CleanupWorkLedgerEntry> GetEntries()
@@ -94,12 +102,64 @@ internal sealed class MeetingCleanupWorkLedgerService
         {
             if (!Load().TryGetValue(fingerprint, out var entry) || entry.State != CleanupWorkState.ManualReview ||
                 entry.Action != action || entry.Detail is null ||
-                !entry.Detail.StartsWith("Automatic archive, merge, and transcript regeneration are paused", StringComparison.Ordinal))
+                !(entry.Detail.StartsWith("Automatic archive, merge, and transcript regeneration are paused", StringComparison.Ordinal) ||
+                  entry.Detail.StartsWith("This change requires a high-confidence recommendation and a verified recovery copy", StringComparison.Ordinal)))
                 return false;
             _entries![fingerprint] = entry with { State = CleanupWorkState.Pending, UpdatedAtUtc = DateTimeOffset.UtcNow, Detail = null };
             Save();
             return true;
         }
+    }
+
+    public bool AcknowledgeUnknown(string fingerprint, DateTimeOffset? expectedUpdatedAtUtc = null,
+        IEnumerable<AutomaticRecoverySnapshot>? snapshots = null)
+    {
+        if (string.IsNullOrWhiteSpace(fingerprint)) return false;
+        lock (_gate)
+        {
+            var entries = Load();
+            if (_loadFailed || !entries.TryGetValue(fingerprint, out var entry) ||
+                entry.State is not (CleanupWorkState.ManualReview or CleanupWorkState.Failed) ||
+                expectedUpdatedAtUtc.HasValue && entry.UpdatedAtUtc != expectedUpdatedAtUtc.Value) return false;
+            _entries![fingerprint] = entry with { State = CleanupWorkState.AcknowledgedUnknown, UpdatedAtUtc = DateTimeOffset.UtcNow,
+                AcknowledgedEvidenceRevision = snapshots is null ? null : EvidenceRevision(fingerprint, snapshots) };
+            Save();
+            return true;
+        }
+    }
+
+    public int ReopenAcknowledgedWithNewEvidence(IEnumerable<string> linkedFingerprints,
+        IEnumerable<AutomaticRecoverySnapshot>? snapshots = null)
+    {
+        var linked = linkedFingerprints.ToHashSet(StringComparer.Ordinal);
+        var knownSnapshots = snapshots?.ToArray();
+        var latestEvidence = (knownSnapshots ?? []).GroupBy(snapshot => snapshot.Receipt.Fingerprint, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.Max(snapshot => snapshot.Receipt.CreatedAtUtc), StringComparer.Ordinal);
+        lock (_gate)
+        {
+            var reopened = 0;
+            foreach (var (key, entry) in Load().ToArray())
+            {
+                if (entry.State != CleanupWorkState.AcknowledgedUnknown) continue;
+                var evidenceChanged = knownSnapshots is not null && entry.AcknowledgedEvidenceRevision is not null &&
+                    entry.AcknowledgedEvidenceRevision != EvidenceRevision(key, knownSnapshots);
+                var newerReceipt = latestEvidence.TryGetValue(key, out var createdAt) && createdAt > entry.UpdatedAtUtc;
+                if (!linked.Contains(key) && !evidenceChanged && !newerReceipt) continue;
+                _entries![key] = entry with { State = CleanupWorkState.ManualReview, UpdatedAtUtc = DateTimeOffset.UtcNow };
+                reopened++;
+            }
+            if (reopened > 0) Save();
+            return reopened;
+        }
+    }
+
+    private static string EvidenceRevision(string fingerprint, IEnumerable<AutomaticRecoverySnapshot> snapshots)
+    {
+        var evidence = string.Join("\n", snapshots.Where(snapshot => snapshot.Receipt.Fingerprint == fingerprint)
+            .OrderBy(snapshot => snapshot.Receipt.CreatedAtUtc)
+            .Select(snapshot => $"{snapshot.Receipt.CreatedAtUtc:O}|{snapshot.Receipt.State}|" +
+                string.Join(",", snapshot.Receipt.Artifacts.Select(artifact => $"{artifact.Length}:{artifact.Sha256}"))));
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(evidence)));
     }
 
     public bool IsEligibleForAutomaticApply(string fingerprint)
@@ -147,7 +207,8 @@ internal sealed class MeetingCleanupWorkLedgerService
                 recoveryVerified ?? previous?.RecoveryVerified ?? false,
                 state == CleanupWorkState.Failed && previous?.State != CleanupWorkState.Failed
                     ? null : previous?.FailureInputRevision,
-                previous?.PublishedRecoveryAttempted ?? false);
+                previous?.PublishedRecoveryAttempted ?? false,
+                previous?.AcknowledgedEvidenceRevision);
             Save();
         }
     }
@@ -409,7 +470,7 @@ internal sealed class MeetingCleanupWorkLedgerService
         }
     }
 
-    private static (CleanupWorkState State, string? Detail)? ResolveTerminalOutcome(
+    private (CleanupWorkState State, string? Detail)? ResolveTerminalOutcome(
         CleanupWorkLedgerEntry entry, MeetingSessionManifest manifest)
     {
         var stage = entry.Action switch
@@ -429,7 +490,11 @@ internal sealed class MeetingCleanupWorkLedgerService
         if (manifest.State != SessionState.Published) return null;
         if (stage is null) return (CleanupWorkState.Completed, null);
         if (stage.State == StageExecutionState.Succeeded && manifest.PublishStatus.State == StageExecutionState.Succeeded)
+        {
+            if (entry.Action == MeetingCleanupAction.RegenerateTranscript && _verifyPublishedTranscript?.Invoke(manifest) != true)
+                return (CleanupWorkState.ManualReview, "Transcript work finished, but its published artifacts could not be verified.");
             return (CleanupWorkState.Completed, null);
+        }
         if (stage.State is StageExecutionState.Failed or StageExecutionState.Skipped)
             return (CleanupWorkState.Failed, SafeFailureDetail(stage.Message));
         if (manifest.PublishStatus.State == StageExecutionState.Failed)
@@ -604,16 +669,24 @@ internal sealed class MeetingCleanupWorkLedgerService
 
         try
         {
-            var document = File.Exists(_path)
-                ? JsonSerializer.Deserialize<CleanupWorkLedgerDocument>(File.ReadAllText(_path), SerializerOptions)
-                : null;
-            _entries = (document?.Entries ?? Array.Empty<CleanupWorkLedgerEntry>())
+            try { _ = File.GetAttributes(_path); }
+            catch (FileNotFoundException) { _entries = new(StringComparer.Ordinal); return _entries; }
+            catch (DirectoryNotFoundException) { _entries = new(StringComparer.Ordinal); return _entries; }
+            var document = JsonSerializer.Deserialize<CleanupWorkLedgerDocument>(File.ReadAllText(_path), SerializerOptions)
+                ?? throw new InvalidDataException("Cleanup history is empty or malformed.");
+            if (document.Entries is null) throw new InvalidDataException("Cleanup history has no entries.");
+            _entries = document.Entries
                 .Where(entry => !string.IsNullOrWhiteSpace(entry.Fingerprint))
                 .ToDictionary(entry => entry.Fingerprint, StringComparer.Ordinal);
         }
         catch
         {
-            _entries = new Dictionary<string, CleanupWorkLedgerEntry>(StringComparer.Ordinal);
+            _loadFailed = true;
+            _entries = new Dictionary<string, CleanupWorkLedgerEntry>(StringComparer.Ordinal)
+            {
+                [UnreadableLedgerFingerprint] = new(UnreadableLedgerFingerprint, CleanupWorkState.ManualReview,
+                    DateTimeOffset.UtcNow, Detail: "Cleanup history could not be read. Its original file was preserved."),
+            };
         }
 
         return _entries;
@@ -621,6 +694,7 @@ internal sealed class MeetingCleanupWorkLedgerService
 
     private void Save()
     {
+        if (_loadFailed) throw new IOException("Cleanup history is unavailable; the original file was preserved.");
         var directory = Path.GetDirectoryName(_path) ?? throw new InvalidOperationException("Ledger path must include a parent directory.");
         Directory.CreateDirectory(directory);
         var tempPath = _path + "." + Guid.NewGuid().ToString("N") + ".tmp";

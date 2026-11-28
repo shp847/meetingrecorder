@@ -564,8 +564,13 @@ internal static class MeetingCleanupRecommendationEngine
 
     private static MeetingCleanupRecommendation? TryBuildRegenerateRecommendation(MeetingInspectionRecord inspection)
     {
-        if (string.IsNullOrWhiteSpace(inspection.Meeting.AudioPath) ||
-            !File.Exists(inspection.Meeting.AudioPath))
+        if (inspection.Manifest?.State == SessionState.Failed &&
+            inspection.Manifest.TranscriptionStatus.State != StageExecutionState.Failed)
+        {
+            return null;
+        }
+
+        if (MeetingRecoverySourceInspector.Inspect(inspection.Meeting.AudioPath, inspection.Manifest) != MeetingRecommendationAvailability.Available)
         {
             return null;
         }

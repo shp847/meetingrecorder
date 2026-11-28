@@ -20,11 +20,21 @@ internal sealed record CleanupSchedulerStatus(
     int ReviewRequiredCount = 0,
     int ProviderBlockedCount = 0)
 {
+    public IReadOnlyList<CleanupAttentionItem> AttentionItems { get; init; } = Array.Empty<CleanupAttentionItem>();
+    public IReadOnlyList<CleanupWorkLedgerEntry> LedgerEntries { get; init; } = Array.Empty<CleanupWorkLedgerEntry>();
     public string PrimaryBlocker => DisabledSpeakerLabelCount > 0
         ? $"{DisabledSpeakerLabelCount} speaker-label fix(es) are disabled by the work plan."
         : DisabledCleanupCount > 0
                 ? $"{DisabledCleanupCount} safe cleanup fix(es) are disabled by the work plan."
                 : string.Empty;
+}
+
+internal sealed record CleanupAttentionItem(
+    string Fingerprint,
+    CleanupWorkLedgerEntry? Entry,
+    MeetingCleanupRecommendation? Recommendation)
+{
+    public bool IsUnlinked => Recommendation is null;
 }
 
 internal static class MeetingCleanupAutoApplyPlanner
@@ -68,18 +78,19 @@ internal static class MeetingCleanupAutoApplyPlanner
         ArgumentNullException.ThrowIfNull(isScheduled);
         ArgumentNullException.ThrowIfNull(isSummaryBlocked);
 
-        var safeFixes = MainWindowInteractionLogic.GetAutoApplicableMeetingCleanupRecommendations(recommendations);
-        var pendingSafeFixes = safeFixes
-            .Where(recommendation => ledger.IsEligibleForAutomaticApply(recommendation.Fingerprint))
-            .ToArray();
         var allEntries = ledger.GetEntries()
             .Where(entry => entry.Action != MeetingCleanupAction.GenerateSummary)
             .ToArray();
+        var entriesByFingerprint = allEntries.ToDictionary(entry => entry.Fingerprint, StringComparer.Ordinal);
+        bool IsPending(MeetingCleanupRecommendation recommendation) =>
+            !entriesByFingerprint.TryGetValue(recommendation.Fingerprint, out var entry) || entry.State == CleanupWorkState.Pending;
+        var safeFixes = MainWindowInteractionLogic.GetAutoApplicableMeetingCleanupRecommendations(recommendations);
+        var pendingSafeFixes = safeFixes.Where(IsPending).ToArray();
         var currentFingerprints = recommendations.Select(item => item.Fingerprint).ToHashSet(StringComparer.Ordinal);
         var recommendationsByFingerprint = recommendations.ToDictionary(item => item.Fingerprint, StringComparer.Ordinal);
         var ledgerEntries = allEntries.Where(entry => currentFingerprints.Contains(entry.Fingerprint) ||
             entry.State is CleanupWorkState.Queued or CleanupWorkState.Processing ||
-            entry.Detail?.Contains("recovery", StringComparison.OrdinalIgnoreCase) == true && entry.State == CleanupWorkState.ManualReview)
+            entry.State is CleanupWorkState.ManualReview or CleanupWorkState.Failed)
             .ToArray();
         var activePaths = activeManifestPaths ?? new HashSet<string>(StringComparer.Ordinal);
         var processingEntries = ledgerEntries
@@ -100,13 +111,21 @@ internal static class MeetingCleanupAutoApplyPlanner
         var deferred = pendingSafeFixes.Count(recommendation =>
             !isScheduled(recommendation) &&
             !isSummaryBlocked(recommendation));
-        var reviewRequired = ledgerEntries.Count(entry =>
-            entry.State == CleanupWorkState.ManualReview ||
-            (entry.State == CleanupWorkState.Failed && !CanRetry(entry)));
+        var attentionItems = ledgerEntries
+            .Where(entry => entry.State == CleanupWorkState.ManualReview ||
+                entry.State == CleanupWorkState.Failed &&
+                !(CanRetry(entry) && entry.AutomaticRetryCount < 3 && MeetingCleanupWorkLedgerService.IsTransientFailure(entry.Detail)))
+            .Select(entry => new CleanupAttentionItem(entry.Fingerprint, entry, recommendationsByFingerprint.GetValueOrDefault(entry.Fingerprint)))
+            .ToList();
+        attentionItems.AddRange(recommendations
+            .Where(recommendation => recommendation.Action != MeetingCleanupAction.GenerateSummary &&
+                !entriesByFingerprint.ContainsKey(recommendation.Fingerprint) &&
+                CleanupReviewProjection.Resolve(recommendation, null, isScheduled(recommendation)).NeedsAttention)
+            .Select(recommendation => new CleanupAttentionItem(recommendation.Fingerprint, null, recommendation)));
 
         return new CleanupSchedulerStatus(
             safeFixes.Count,
-            GetEligibleScheduledRecommendations(recommendations, ledger, isScheduled).Count,
+            recommendations.Count(recommendation => recommendation.Action != MeetingCleanupAction.GenerateSummary && isScheduled(recommendation) && IsPending(recommendation)),
             processingEntries.Count(entry => entry.State == CleanupWorkState.Queued && !activeEntries.Contains(entry)),
             processingEntries.Count(entry => entry.State == CleanupWorkState.Processing || activeEntries.Contains(entry)),
             pendingSafeFixes.Count(recommendation => IsSpeakerLabelAction(recommendation.Action) && !isScheduled(recommendation)),
@@ -118,8 +137,8 @@ internal static class MeetingCleanupAutoApplyPlanner
             retryableFailed,
             allEntries.Count(entry => entry.State == CleanupWorkState.Completed),
             deferred,
-            reviewRequired,
-            providerBlocked);
+            attentionItems.Count,
+            providerBlocked) { AttentionItems = attentionItems.ToArray(), LedgerEntries = allEntries };
     }
 
     public static IReadOnlyList<MeetingCleanupRecommendation> GetNextAutomaticBatch(

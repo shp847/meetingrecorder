@@ -188,6 +188,27 @@ public sealed class MeetingCleanupAutoApplyPlannerTests : IDisposable
     }
 
     [Fact]
+    public void AttentionSnapshot_Includes_UnlinkedWork_And_Excludes_AcknowledgedHistory()
+    {
+        var ledger = new MeetingCleanupWorkLedgerService(Path.Combine(_root, "attention-ledger.json"));
+        var linked = CreateRecommendation("linked", MeetingCleanupAction.Merge, MeetingCleanupConfidence.High, false);
+        ledger.Record("linked", CleanupWorkState.ManualReview, detail: "Needs review", action: linked.Action);
+        ledger.Record("unlinked", CleanupWorkState.ManualReview, detail: "Unknown outcome", action: MeetingCleanupAction.Archive);
+        ledger.Record("old-failure", CleanupWorkState.Failed, detail: "Unknown failure");
+        ledger.Record("summary", CleanupWorkState.Failed, action: MeetingCleanupAction.GenerateSummary);
+        Assert.True(ledger.AcknowledgeUnknown("unlinked"));
+
+        var status = MeetingCleanupAutoApplyPlanner.BuildSchedulerStatus([linked], ledger, _ => false, _ => false);
+
+        Assert.Equal(2, status.ReviewRequiredCount);
+        Assert.Equal(["linked", "old-failure"], status.AttentionItems.Select(item => item.Fingerprint).Order().ToArray());
+        Assert.True(status.AttentionItems.Single(item => item.Fingerprint == "old-failure").IsUnlinked);
+        var historical = new MeetingCleanupWorkLedgerService(Path.Combine(_root, "attention-ledger.json")).GetEntries().Single(item => item.Fingerprint == "unlinked");
+        Assert.Equal(CleanupWorkState.AcknowledgedUnknown, historical.State);
+        Assert.Equal("Unknown outcome", historical.Detail);
+    }
+
+    [Fact]
     public void BuildSchedulerStatus_Leaves_ManualReview_And_Failed_Work_Out_Of_Automatic_Eligibility()
     {
         var ledger = new MeetingCleanupWorkLedgerService(

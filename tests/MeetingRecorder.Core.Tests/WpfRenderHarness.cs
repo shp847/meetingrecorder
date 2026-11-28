@@ -680,8 +680,31 @@ internal static class WpfRenderHarness
                         typeof(MainWindow).GetField("_meetingCleanupRecommendations", fields)!.SetValue(window, recommendations);
                         var ledger = (MeetingCleanupWorkLedgerService)typeof(MainWindow).GetField("_meetingCleanupWorkLedgerService", fields)!.GetValue(window)!;
                         ledger.Record("failed", CleanupWorkState.Failed, action: MeetingCleanupAction.GenerateSpeakerLabels);
+                        ledger.Record("unlinked", CleanupWorkState.ManualReview, detail: "Unknown outcome", action: MeetingCleanupAction.Merge);
                         typeof(MainWindow).GetMethod("UpdateMeetingCleanupRecommendationsEditor", fields)!.Invoke(window, [null]);
                         RequireElement<Button>(window, "MeetingsToolsButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        var attention = RequireElement<DataGrid>(window, "MeetingAttentionDataGrid");
+                        if (attention.Items.Count != 2 || !RequireElement<Button>(window, "MeetingsToolsButton").Content.ToString()!.StartsWith("2 ", StringComparison.Ordinal))
+                            throw new InvalidOperationException("Attention count must match the linked and unlinked entries, regardless of meeting selection.");
+                        var attentionSearch = RequireElement<TextBox>(window, "MeetingAttentionSearchTextBox");
+                        attentionSearch.Text = "unlinked";
+                        if (attention.Items.Count != 1 || !RequireElement<TextBlock>(window, "MeetingAttentionStatusTextBlock").Text.Contains("1 of 2", StringComparison.Ordinal))
+                            throw new InvalidOperationException("Attention search must disclose both the filtered and total counts.");
+                        attentionSearch.Clear();
+                        if (attention.Items.Count != 2) throw new InvalidOperationException("Clearing attention search must restore all counted items.");
+                        window.UpdateLayout();
+                        FlushDispatcher(window.Dispatcher, DispatcherPriority.Render);
+                        SaveScreenshot(window, Path.Combine(rootDirectory, "attention-before.png"), rasterScale);
+                        var orphan = attention.Items.Cast<object>().Single(item =>
+                            (string?)item.GetType().GetProperty("Meeting")!.GetValue(item) == "Unlinked record");
+                        attention.SelectedItem = orphan;
+                        var acknowledge = RequireElement<Button>(window, "AcknowledgeMeetingAttentionButton");
+                        if (!acknowledge.IsEnabled) throw new InvalidOperationException("An unlinked unknown item must be acknowledgeable.");
+                        acknowledge.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        if (attention.Items.Count != 1 || ledger.GetEntries().Single(entry => entry.Fingerprint == "unlinked").State != CleanupWorkState.AcknowledgedUnknown ||
+                            RequireElement<DataGrid>(window, "AcknowledgedAttentionDataGrid").Items.Count != 1)
+                            throw new InvalidOperationException("Acknowledgment must remove the attention item while preserving unknown history.");
+                        RequireElement<Expander>(window, "MeetingsOtherActivityExpander").IsExpanded = true;
                         var review = RequireElement<Expander>(window, "LegacyMeetingCleanupReviewExpander");
                         review.IsExpanded = true;
                         review.BringIntoView();
@@ -697,12 +720,14 @@ internal static class WpfRenderHarness
                     if (state == SyntheticShellState.CleanupRecommendation)
                     {
                         RequireElement<Button>(window, "MeetingsToolsButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        RequireElement<Expander>(window, "MeetingsOtherActivityExpander").IsExpanded = true;
                         WaitForCleanupRecommendation(window);
                         WriteProgress(progressPath, "cleanup-recommendation-loaded");
                     }
                     if (state == SyntheticShellState.CleanupRecovery)
                     {
                         RequireElement<Button>(window, "MeetingsToolsButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                        RequireElement<Expander>(window, "MeetingsOtherActivityExpander").IsExpanded = true;
                         var restore = RequireElement<Button>(window, "RestoreAutomaticBackupButton");
                         var transcript = Path.Combine(config.TranscriptOutputDir, "synthetic-recovery.md");
                         WaitForCondition(window.Dispatcher, () => restore.IsVisible &&

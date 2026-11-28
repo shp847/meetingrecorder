@@ -9,6 +9,24 @@ public sealed class MeetingRecommendationResolverTests
     private readonly MeetingRecommendationResolver _resolver = new();
 
     [Fact]
+    public void FailedSession_WithPublishedTranscript_IsNotReportedAsTranscriptRecovery()
+    {
+        var result = _resolver.Resolve(Input(sessionState: SessionState.Failed,
+            transcript: MeetingRecommendationAvailability.Available), Now);
+        Assert.NotEqual(MeetingPrimaryRecommendationKind.RecoverTranscript, result.Kind);
+    }
+
+    [Fact]
+    public void FailureInAnotherStage_IsNotDescribedAsFailedTranscription()
+    {
+        var input = Input(sessionState: SessionState.Failed, transcript: MeetingRecommendationAvailability.Missing)
+            with { TranscriptionStage = StageExecutionState.Succeeded };
+        var result = _resolver.Resolve(input, Now);
+        Assert.Equal(MeetingPrimaryRecommendationKind.Blocked, result.Kind);
+        Assert.Equal("other-failed-stage", result.ReasonCode);
+    }
+
+    [Fact]
     public void Resolve_Prefers_Recoverable_Transcript_Failure_Over_All_Lower_Work()
     {
         var result = _resolver.Resolve(Input(

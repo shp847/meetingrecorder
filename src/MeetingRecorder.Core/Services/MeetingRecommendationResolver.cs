@@ -105,6 +105,7 @@ public sealed record MeetingRecommendationInput(
     /// retain the existing metadata-only ranking behavior.
     /// </summary>
     public MeetingPresentationState? PresentationState { get; init; }
+    public StageExecutionState? TranscriptionStage { get; init; }
 }
 
 public sealed record MeetingPrimaryRecommendation(
@@ -182,8 +183,30 @@ public sealed class MeetingRecommendationResolver
                 reasonCode: "archived");
         }
 
-        var transcriptNeedsRecovery = input.SessionState == SessionState.Failed ||
-            input.Transcript == MeetingRecommendationAvailability.Missing;
+        if (input.SessionState == SessionState.Failed && input.Transcript is MeetingRecommendationAvailability.Unknown or MeetingRecommendationAvailability.Stale)
+        {
+            return Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Blocked,
+                "Check transcript status", "Existing transcript files could not be verified after the earlier failure.",
+                MeetingRecommendationSeverity.High, MeetingRecommendationActionTarget.CheckAgain,
+                eligible: true, blockReason: "Check the meeting files before retrying.", reasonCode: "transcript-unverified");
+        }
+        if (input.SessionState == SessionState.Failed && input.Transcript == MeetingRecommendationAvailability.Available &&
+            input.TranscriptionStage is not null and not StageExecutionState.Failed)
+        {
+            return Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Blocked,
+                "Review incomplete meeting", "A later processing stage failed; the published transcript is available.",
+                MeetingRecommendationSeverity.High, MeetingRecommendationActionTarget.MeetingDetails,
+                eligible: true, blockReason: "Review the meeting's processing status.", reasonCode: "other-failed-stage");
+        }
+        var transcriptNeedsRecovery = input.Transcript == MeetingRecommendationAvailability.Missing;
+        if (transcriptNeedsRecovery && input.SessionState == SessionState.Failed &&
+            input.TranscriptionStage is not null and not StageExecutionState.Failed)
+        {
+            return Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Blocked,
+                "Review incomplete meeting", "The meeting did not finish, but the failed stage is not confirmed as transcription.",
+                MeetingRecommendationSeverity.High, MeetingRecommendationActionTarget.MeetingDetails,
+                eligible: true, blockReason: "Review the meeting before retrying.", reasonCode: "other-failed-stage");
+        }
         if (transcriptNeedsRecovery)
         {
             return input.RecoverableSource switch
@@ -451,6 +474,7 @@ public sealed class MeetingRecommendationResolver
             kind.ToString(),
             actionTarget.ToString(),
             input.SessionState?.ToString() ?? "unknown",
+            input.TranscriptionStage?.ToString() ?? "unknown",
             input.RecoverableSource.ToString(),
             input.LocalTranscriptionSetup.ToString(),
             input.Transcript.ToString(),

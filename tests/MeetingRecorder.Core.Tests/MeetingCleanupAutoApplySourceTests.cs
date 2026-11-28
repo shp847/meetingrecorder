@@ -66,7 +66,13 @@ public sealed class MeetingCleanupAutoApplySourceTests
         var methodBlock = source[methodStart..methodEnd];
 
         Assert.Contains("AutomaticMutationContainmentPolicy.CanDispatch", methodBlock, StringComparison.Ordinal);
-        Assert.Contains("RecordContainmentHold", methodBlock, StringComparison.Ordinal);
+        Assert.DoesNotContain("RecordContainmentHold", methodBlock, StringComparison.Ordinal);
+        Assert.DoesNotContain("ReleaseContainmentHold", methodBlock, StringComparison.Ordinal);
+        var executionStart = source.IndexOf("private async Task ExecuteAutomaticMeetingCleanupRecommendationAsync", StringComparison.Ordinal);
+        var executionEnd = source.IndexOf("private async Task<bool> VerifyAutomaticArchiveAsync", executionStart, StringComparison.Ordinal);
+        var execution = source[executionStart..executionEnd];
+        Assert.Contains("_automaticMeetingRecoveryService.PrepareAsync", execution, StringComparison.Ordinal);
+        Assert.Contains("_automaticMeetingRecoveryService.AreOriginalsUnchangedAsync", execution, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -163,7 +169,7 @@ public sealed class MeetingCleanupAutoApplySourceTests
         Assert.Contains("MeetingCleanupSecondaryTextBlock", bannerBlock, StringComparison.Ordinal);
         Assert.Contains("MeetingCleanupLibraryTextBlock", bannerBlock, StringComparison.Ordinal);
         Assert.Contains("RunReadyMeetingCleanupWorkButton_OnClick", bannerBlock, StringComparison.Ordinal);
-        Assert.Contains("Review Protected Changes", bannerBlock, StringComparison.Ordinal);
+        Assert.Contains("View suggestions", bannerBlock, StringComparison.Ordinal);
         Assert.Contains("MeetingCleanupReviewBannerBorder.Visibility = Visibility.Collapsed;", methodBlock, StringComparison.Ordinal);
         Assert.Contains("MeetingCleanupReviewBannerBorder.Visibility = Visibility.Visible;", methodBlock, StringComparison.Ordinal);
     }
@@ -183,7 +189,7 @@ public sealed class MeetingCleanupAutoApplySourceTests
         Assert.Contains("SmartCleanupEnabled", source, StringComparison.Ordinal);
         Assert.DoesNotContain("PROVIDER BLOCKED", source, StringComparison.Ordinal);
         Assert.Contains("SettingsWindowSection.Summaries", source, StringComparison.Ordinal);
-        Assert.Contains("CLEARED", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("UNCHANGED", source, StringComparison.Ordinal);
         Assert.Contains("disabledLabels=", source, StringComparison.Ordinal);
         Assert.DoesNotContain("IsMeetingActionInProgress() ||\r\n            outstandingCleanupCount", source, StringComparison.Ordinal);
     }

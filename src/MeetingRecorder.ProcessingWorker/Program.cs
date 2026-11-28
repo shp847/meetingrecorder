@@ -1,6 +1,7 @@
 using MeetingRecorder.Core.Configuration;
 using MeetingRecorder.Core.Services;
 using System.Text.Json;
+using Whisper.net;
 
 namespace MeetingRecorder.ProcessingWorker;
 
@@ -10,6 +11,24 @@ internal static class Program
 
     public static async Task<int> Main(string[] args)
     {
+        if (HasArgument(args, "--probe-whisper-model"))
+        {
+            try
+            {
+                var model = TryGetOption(args, "--model");
+                if (string.IsNullOrWhiteSpace(model)) throw new InvalidOperationException();
+                using var factory = WhisperFactory.FromPath(model);
+                using var processor = factory.CreateBuilder().WithThreads(1).Build();
+                Console.WriteLine("Local transcription model loaded.");
+                return 0;
+            }
+            catch (Exception)
+            {
+                Console.Error.WriteLine("Local transcription model could not be loaded.");
+                return 2;
+            }
+        }
+
         if (HasArgument(args, "--run-local-diarization"))
         {
             return await RunLocalDiarizationHelperAsync(args);

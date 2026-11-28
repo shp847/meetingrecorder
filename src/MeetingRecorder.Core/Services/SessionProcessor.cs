@@ -128,9 +128,12 @@ public sealed class SessionProcessor
         CancellationToken cancellationToken)
     {
         var manifest = await ManifestStore.LoadAsync(manifestPath, cancellationToken);
+        var protectExistingPublishedArtifacts = manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true;
         var sessionRoot = Path.GetDirectoryName(manifestPath)
             ?? throw new InvalidOperationException("Manifest path must include a session directory.");
         var processingRoot = Path.Combine(sessionRoot, "processing");
+        if (protectExistingPublishedArtifacts)
+            processingRoot = Path.Combine(processingRoot, "automatic-recovery-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(processingRoot);
 
         var title = string.IsNullOrWhiteSpace(manifest.DetectedTitle) ? manifest.SessionId : manifest.DetectedTitle;
@@ -195,7 +198,7 @@ public sealed class SessionProcessor
 
         try
         {
-            await PublishService.PublishAudioAsync(sourceAudioPath, config.AudioOutputDir, stem, cancellationToken);
+            await PublishService.PublishAudioAsync(sourceAudioPath, config.AudioOutputDir, stem, cancellationToken, protectExistingPublishedArtifacts);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -433,7 +436,8 @@ public sealed class SessionProcessor
                 config.AudioOutputDir,
                 config.TranscriptOutputDir,
                 stem,
-                cancellationToken);
+                cancellationToken,
+                protectExistingPublishedArtifacts);
 
             manifest = manifest with
             {
@@ -483,12 +487,13 @@ public sealed class SessionProcessor
                     reviewOnly: true,
                     cancellationToken: cancellationToken);
             }
-            await PublishedSessionWorkCleanupService.PrunePublishedSessionAsync(
-                ManifestStore,
-                manifestPath,
-                manifest,
-                config.AudioOutputDir,
-                cancellationToken);
+            if (!protectExistingPublishedArtifacts)
+                await PublishedSessionWorkCleanupService.PrunePublishedSessionAsync(
+                    ManifestStore,
+                    manifestPath,
+                    manifest,
+                    config.AudioOutputDir,
+                    cancellationToken);
 
             return published;
         }

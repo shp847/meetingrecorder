@@ -44,7 +44,7 @@ path, worker error, transcript, or provider payload.
 `MeetingRecommendationResolver` returns zero or one presentational next step
 from metadata already collected for that meeting. The ranking is deterministic:
 recovery and setup blockers win over speaker repair, missing artifacts and
-processing; summary retry wins over cleanup; cleanup wins over cosmetic
+processing; cleanup wins over cosmetic
 metadata work. The result carries a stable reason code, bounded target scope,
 freshness, input revision, and a policy-versioned fingerprint. It never reads
 audio, transcript, speaker-profile, path, or provider payloads.
@@ -56,8 +56,8 @@ Stale or archived Sprint 2 row state promotes no action. Existing UI surfaces
 may continue to show normal catalog actions and use the shared resolved result
 for their concise explanation.
 
-Users may dismiss only a matching low- or medium-risk cleanup, summary-retry,
-or metadata recommendation. A dismissal expires after 30 days and is invalid
+Users may dismiss only a matching low- or medium-risk cleanup or metadata
+recommendation. A dismissal expires after 30 days and is invalid
 when its fingerprint or policy version changes. It cannot hide a failure,
 blocked state, missing artifact, or required repair.
 
@@ -86,7 +86,7 @@ and cosmetic metadata. The selected row always uses the existing recommendation
 or action target; it cannot dispatch work or make a queue acceptance look
 complete.
 
-Only current low- or medium-risk cleanup, summary-retry, and metadata
+Only current low- or medium-risk cleanup and metadata
 suggestions are dismissible. A failure, block, missing artifact, or speaker
 integrity concern remains visible even when a lower recommendation is
 dismissed. A stale catalog yields `Refresh required`, never all-clear; an empty
@@ -130,13 +130,22 @@ cleanup.
 
 ## Cleanup review
 
-Cleanup candidates use one recommendation snapshot for row promotion, review,
-and safe-batch planning. The review surface can filter and prioritize that
-snapshot, but does not recompute it. `Apply Safe Fixes` remains explicit:
-eligible, blocked, and review-only work are shown before dispatch; every item
-is revalidated independently and result text distinguishes queued work from
-completed work. Recommendation dismissal affects promotion only. Permanent
-delete is never a cleanup candidate or an automatic fix.
+Activity and review opens on decisions needing attention, using one snapshot for
+the count and its list. The list includes unresolved unlinked ledger records;
+its search states how many items match, while reopening the count clears the
+search. Automatic work, suggestions, and history are available separately.
+Unlinked records may be acknowledged with their outcome still unknown; the
+record and evidence remain, and newly linked or changed evidence reopens it.
+Unreadable cleanup history is reported and never replaced with an empty ledger.
+
+High-confidence protected work runs automatically only after current inputs and
+recovery copies pass verification. Missing-transcript recovery verifies the
+source and loads the configured local Whisper model in a short-lived worker.
+Automatic attempts preserve prior failure history, keep original audio and work
+files, and never overwrite existing published audio or transcript artifacts.
+Queued work is completed only after the published transcript and ready marker
+are verified. Failed readiness checks remain visible for review, and transient
+safe failures use bounded retries. Permanent delete is never automatic.
 
 ## Meeting detail
 

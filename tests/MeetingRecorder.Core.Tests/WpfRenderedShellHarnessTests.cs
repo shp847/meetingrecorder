@@ -119,6 +119,14 @@ public sealed class WpfRenderedShellHarnessTests
     }
 
     [Fact]
+    public void Cleanup_Attention_RemainsUsableAt125PercentScaling()
+    {
+        var evidence = WpfRenderHarness.CaptureShell(
+            WpfRenderHarness.SyntheticShellState.CleanupReviewFiltering, 1024, 768, 1.25d);
+        Assert.True(File.Exists(evidence.ScreenshotPath));
+    }
+
+    [Fact]
     public void Safe_Cleanup_Continues_While_Home_Is_Open()
     {
         var evidence = WpfRenderHarness.CaptureShell(

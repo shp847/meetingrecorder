@@ -45,7 +45,8 @@ public sealed record MeetingProcessingOverrides(
     string? TranscriptionModelFileName,
     bool SkipSpeakerLabeling = false,
     bool ForceTranscription = false,
-    bool ForceSpeakerLabeling = false);
+    bool ForceSpeakerLabeling = false,
+    bool ProtectExistingPublishedArtifacts = false);
 
 public enum DiarizationAttributionMode
 {

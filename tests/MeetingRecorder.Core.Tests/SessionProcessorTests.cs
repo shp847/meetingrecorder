@@ -10,6 +10,58 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class SessionProcessorTests
 {
     [Fact]
+    public async Task AutomaticTranscriptRecovery_PreservesOriginalChunksAndPublishesVerifiedArtifacts()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        var work = Path.Combine(root, "work");
+        var audio = Path.Combine(root, "audio");
+        var transcripts = Path.Combine(root, "transcripts");
+        Directory.CreateDirectory(work);
+        Directory.CreateDirectory(audio);
+        Directory.CreateDirectory(transcripts);
+        try
+        {
+            var builder = new ArtifactPathBuilder();
+            var store = new SessionManifestStore(builder);
+            var manifest = await store.CreateAsync(work, MeetingPlatform.Teams, "Recovery test", Array.Empty<DetectionSignal>());
+            var session = Path.Combine(work, manifest.SessionId);
+            var path = Path.Combine(session, "manifest.json");
+            var raw = Path.Combine(session, "raw", "original.wav");
+            await WriteSilentWaveFileAsync(raw, TimeSpan.FromSeconds(1));
+            var bytes = await File.ReadAllBytesAsync(raw);
+            await store.SaveAsync(manifest with
+            {
+                State = SessionState.Queued,
+                EndedAtUtc = manifest.StartedAtUtc.AddSeconds(1),
+                RawChunkPaths = [raw],
+                ProcessingOverrides = new MeetingProcessingOverrides(null, null, SkipSpeakerLabeling: true,
+                    ForceTranscription: true, ProtectExistingPublishedArtifacts: true),
+            }, path);
+            var processor = new SessionProcessor(store, builder, new WaveChunkMerger(), new FakeTranscriptionProvider(),
+                new TrackingDiarizationProvider(), new TranscriptRenderer(), new FilePublishService());
+
+            var published = await processor.ProcessAsync(path, new AppConfig
+            {
+                WorkDir = work, AudioOutputDir = audio, TranscriptOutputDir = transcripts,
+                TranscriptionModelPath = Path.Combine(root, "models", "dummy.bin"),
+            });
+            var completed = await store.LoadAsync(path);
+            Assert.Equal(SessionState.Published, completed.State);
+            Assert.Equal(bytes, await File.ReadAllBytesAsync(raw));
+            Assert.Contains(raw, completed.RawChunkPaths);
+            Assert.True(File.Exists(published.MarkdownPath));
+            Assert.True(File.Exists(published.JsonPath));
+            Assert.True(File.Exists(published.ReadyMarkerPath));
+            await PublishedSessionWorkCleanupService.PrunePublishedSessionsAsync(store, work, audio);
+            Assert.Equal(bytes, await File.ReadAllBytesAsync(raw));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+        }
+    }
+
+    [Fact]
     public async Task ProcessAsync_Marks_Source_Audio_Preparation_Failure_As_Failed()
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));

@@ -9,6 +9,48 @@ public sealed class MeetingCleanupWorkLedgerServiceTests : IDisposable
     private readonly string _root = Path.Combine(Path.GetTempPath(), "MeetingRecorder.Tests", Guid.NewGuid().ToString("N"));
 
     [Fact]
+    public void AcknowledgedUnknown_ReopensWhenExistingRecoveryEvidenceChanges()
+    {
+        var ledger = CreateLedger();
+        ledger.Record("unknown", CleanupWorkState.ManualReview, detail: "Original evidence");
+        var receipt = new AutomaticRecoveryReceipt(1, "unknown", "Merge", [], DateTimeOffset.UtcNow.AddDays(-1), "Prepared", []);
+        var snapshot = new AutomaticRecoverySnapshot(_root, receipt);
+        Assert.True(ledger.AcknowledgeUnknown("unknown", snapshots: [snapshot]));
+        Assert.Equal(0, ledger.ReopenAcknowledgedWithNewEvidence([], [snapshot]));
+        Assert.Equal(1, ledger.ReopenAcknowledgedWithNewEvidence([], [snapshot with { Receipt = receipt with { State = "Review" } }]));
+        Assert.Equal(CleanupWorkState.ManualReview, Assert.Single(ledger.GetEntries()).State);
+    }
+
+    [Fact]
+    public void UnreadableHistoryIsReportedAndNeverOverwritten()
+    {
+        Directory.CreateDirectory(_root);
+        var path = Path.Combine(_root, "broken-ledger.json");
+        File.WriteAllText(path, "{broken");
+        var ledger = new MeetingCleanupWorkLedgerService(path);
+        var item = Assert.Single(ledger.GetEntries());
+        Assert.Equal(MeetingCleanupWorkLedgerService.UnreadableLedgerFingerprint, item.Fingerprint);
+        Assert.False(ledger.AcknowledgeUnknown(item.Fingerprint));
+        Assert.Throws<IOException>(() => ledger.Record("another", CleanupWorkState.Pending));
+        Assert.Equal("{broken", File.ReadAllText(path));
+    }
+
+    [Fact]
+    public void AcknowledgedUnknown_ReopensWhenARecommendationCanBeLinked()
+    {
+        var ledger = CreateLedger();
+        ledger.Record("unknown", CleanupWorkState.ManualReview, detail: "Original evidence");
+        var observed = Assert.Single(ledger.GetEntries());
+        Assert.False(ledger.AcknowledgeUnknown("unknown", observed.UpdatedAtUtc.AddSeconds(1)));
+        Assert.True(ledger.AcknowledgeUnknown("unknown", observed.UpdatedAtUtc));
+        Assert.Equal(0, ledger.ReopenAcknowledgedWithNewEvidence([], []));
+        Assert.Equal(1, ledger.ReopenAcknowledgedWithNewEvidence(["unknown"], []));
+        var reopened = Assert.Single(ledger.GetEntries());
+        Assert.Equal(CleanupWorkState.ManualReview, reopened.State);
+        Assert.Equal("Original evidence", reopened.Detail);
+    }
+
+    [Fact]
     public void DefaultLedger_UsesTheIsolatedAppRootDuringFixtures()
     {
         using var scope = AppDataPaths.PushTestAppRoot(_root);
