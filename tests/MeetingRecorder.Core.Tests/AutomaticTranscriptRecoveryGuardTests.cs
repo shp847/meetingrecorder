@@ -1,6 +1,7 @@
 using MeetingRecorder.App.Services;
 using MeetingRecorder.Core.Domain;
 using MeetingRecorder.Core.Services;
+using NAudio.Wave;
 
 namespace MeetingRecorder.Core.Tests;
 
@@ -17,7 +18,7 @@ public sealed class AutomaticTranscriptRecoveryGuardTests : IDisposable
         Directory.CreateDirectory(workRoot);
         var source = Path.Combine(workRoot, "source.wav");
         var manifestPath = Path.Combine(workRoot, "manifest.json");
-        File.WriteAllText(source, "original audio");
+        using (var writer = new WaveFileWriter(source, new WaveFormat(16000, 16, 1))) writer.Write(new byte[320], 0, 320);
         File.WriteAllText(manifestPath, "prior failure evidence");
         var started = DateTimeOffset.UtcNow;
         var manifest = new MeetingSessionManifest { State = SessionState.Failed, DetectedTitle = "Test",

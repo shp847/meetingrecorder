@@ -5,6 +5,21 @@ namespace MeetingRecorder.Core.Tests;
 
 public sealed class MeetingRecommendationResolverTests
 {
+    [Theory]
+    [InlineData(MeetingRecommendationAvailability.Invalid, true, "damaged")]
+    [InlineData(MeetingRecommendationAvailability.TooLarge, true, "too large")]
+    [InlineData(MeetingRecommendationAvailability.Available, false, "outside")]
+    public void FailedTranscript_ShowsWhyAutomaticRecoveryNeedsReview(
+        MeetingRecommendationAvailability source, bool withinFolders, string explanation)
+    {
+        var input = Input(sessionState: SessionState.Failed, recoverableSource: source,
+            transcript: MeetingRecommendationAvailability.Missing) with
+            { TranscriptionStage = StageExecutionState.Failed, RecoveryInputsWithinConfiguredFolders = withinFolders };
+        var result = _resolver.Resolve(input, Now);
+        Assert.Equal(MeetingPrimaryRecommendationKind.Blocked, result.Kind);
+        Assert.Contains(explanation, result.Reason, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static readonly DateTimeOffset Now = new(2026, 9, 27, 15, 0, 0, TimeSpan.Zero);
     private readonly MeetingRecommendationResolver _resolver = new();
 

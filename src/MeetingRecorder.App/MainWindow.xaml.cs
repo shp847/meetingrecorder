@@ -7300,7 +7300,8 @@ public partial class MainWindow : Window
             summaryRetryAvailable,
             metadataPolishAvailable,
             recommendations,
-            dismissals) { TranscriptionStage = record.TranscriptionStage };
+            dismissals) { TranscriptionStage = record.TranscriptionStage,
+                RecoveryInputsWithinConfiguredFolders = record.RecoveryInputsWithinConfiguredFolders };
     }
 
     private CancellationToken CreateMeetingBackgroundWorkToken()
@@ -14711,14 +14712,14 @@ public partial class MainWindow : Window
         int remainingRecommendationCount)
     {
         var appliedText = appliedCount == 0
-            ? "Automatic safe cleanup did not apply any fixes."
-            : $"Automatically applied {appliedCount} safe cleanup fix(es).";
+            ? "No automatic cleanup tasks were started."
+            : $"Started {appliedCount} automatic cleanup task(s); work may still be processing.";
         var skippedText = skippedCount == 0
             ? string.Empty
             : $" {skippedCount} item(s) were skipped because the current catalog or policy changed.";
         return remainingRecommendationCount == 0
             ? appliedText + skippedText
-            : $"{appliedText}{skippedText} {remainingRecommendationCount} recommendation(s) still need manual review.";
+            : $"{appliedText}{skippedText} {remainingRecommendationCount} recommendation(s) are available.";
     }
 
     private static string BuildAutomaticMeetingCleanupApplyActivityText(
@@ -18585,7 +18586,11 @@ public partial class MainWindow : Window
                         : "the outcome is unknown.";
             var reason = item.Entry?.State == CleanupWorkState.AcknowledgedUnknown
                 ? $"{action} reviewed; outcome remains unknown."
-                : item.Recommendation?.Title ?? $"{action}: {unknownReason}";
+                : (item.Recommendation?.Description.StartsWith("Source audio is outside", StringComparison.Ordinal) == true ||
+                   item.Recommendation?.Description.StartsWith("A source audio file is damaged", StringComparison.Ordinal) == true ||
+                   item.Recommendation?.Description.StartsWith("The combined source audio is too large", StringComparison.Ordinal) == true)
+                    ? item.Recommendation.Description
+                    : item.Recommendation?.Title ?? $"{action}: {unknownReason}";
             if (item.Fingerprint == MeetingCleanupWorkLedgerService.UnreadableLedgerFingerprint)
                 reason = "Cleanup history could not be read. Its original file is preserved.";
             var evidence = item.Entry?.RecoveryVerified == true

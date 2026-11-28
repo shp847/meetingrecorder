@@ -1,5 +1,6 @@
 using MeetingRecorder.Core.Domain;
 using MeetingRecorder.Core.Services;
+using NAudio.Wave;
 
 namespace MeetingRecorder.Core.Tests;
 
@@ -19,11 +20,29 @@ public sealed class MeetingRecoverySourceInspectorTests : IDisposable
     {
         Directory.CreateDirectory(_root);
         var chunk = Path.Combine(_root, "audio.wav");
-        File.WriteAllText(chunk, "audio");
+        using (var writer = new WaveFileWriter(chunk, new WaveFormat(16000, 16, 1))) writer.Write(new byte[320], 0, 320);
         var manifest = new MeetingSessionManifest { RawChunkPaths = [chunk, Path.Combine(_root, "missing.wav")] };
         Assert.Equal(MeetingRecommendationAvailability.Missing, MeetingRecoverySourceInspector.Inspect(null, manifest));
         Assert.Equal(MeetingRecommendationAvailability.Available,
             MeetingRecoverySourceInspector.Inspect(null, manifest with { RawChunkPaths = [chunk] }));
+    }
+
+    [Fact]
+    public void InvalidWaveAndOutsideFolderAreNotPresentedAsSafe()
+    {
+        Directory.CreateDirectory(_root);
+        var chunk = Path.Combine(_root, "broken.wav");
+        File.WriteAllText(chunk, "not a WAV file");
+        Assert.Equal(MeetingRecommendationAvailability.Invalid, MeetingRecoverySourceInspector.InspectPaths([chunk]));
+        Assert.False(MeetingRecoverySourceInspector.InputsWithinRoots([chunk], [Path.Combine(_root, "other")]));
+        Assert.True(MeetingRecoverySourceInspector.InputsWithinRoots([chunk], [_root]));
+    }
+
+    [Fact]
+    public void MergeLimitLeavesRoomForWaveHeaders()
+    {
+        Assert.False(MeetingRecoverySourceInspector.ExceedsWaveMergeLimit(uint.MaxValue - 4096L));
+        Assert.True(MeetingRecoverySourceInspector.ExceedsWaveMergeLimit(uint.MaxValue - 4095L));
     }
 
     [Fact]

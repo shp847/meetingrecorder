@@ -608,7 +608,7 @@ Important behavior:
 - recognized transient failures retry after 1, 5 and 30 minutes when recovery remains safe; exhausted, uncertain or unprovable work needs review. The app verifies original files and recovery copies before high-confidence automatic work, keeps 512 MB free, and reconciles interrupted archive and merge work at startup. Use `Restore Automatic Backup` on Meetings to recover copies; newer conflicting files are retained.
 - sparse-transcript recommendations stay manual so the app does not automatically spend time retranscribing long recordings that may contain unusable source audio
 - split and lower-confidence actions stay manual
-- on first launch after the updated build, the versioned `published-meeting-repair-v8` pass can now merge longer same-title split chains from repeated auto-stop / auto-start churn when the chain includes at least one short fragment, auto-merge a short-gap exact-title split when the matching work manifests still point at the same specific meeting window/title evidence, republish repairable historical microphone sessions from `%LOCALAPPDATA%\MeetingRecorder\work` only when the previous v7 echo repair did not already run, and queue suspicious over-fragmented speaker labels for repair when speaker labeling is ready
+- automatic protected cleanup uses the verified Smart Cleanup workflow; the legacy startup repair no longer changes published meetings outside it
 - speaker-label repair reuses the existing published transcript text by writing a fresh `transcription.snapshot.json` without the old speaker IDs or labels, then re-runs diarization from the published audio instead of forcing a full retranscription
 - successful publishes now also normalize the work manifest onto the retained published audio, prune raw capture chunks from the session `raw` folder, and delete redundant work-cache processing WAVs when a matching published recording exists; startup reclaims the same artifacts from older already-published sessions so `%LOCALAPPDATA%\MeetingRecorder\work` does not keep growing without bound
 - repaired merged publishes now show duration from the repaired artifact itself when the preserved original stem would otherwise point back to stale manifest timing
@@ -630,9 +630,13 @@ the record remains in history and returns to attention if new evidence appears.
 Smart Cleanup retries older failed transcripts only when source audio and the
 local Whisper model pass readiness checks. It preserves the previous failure
 record and original audio, and does not overwrite an existing published
-transcript. High-confidence protected cleanup requires verified recovery copies
+transcript. Damaged WAV files, audio too large for WAV processing, and audio
+outside the configured meeting folders are identified for review instead of
+being queued automatically. High-confidence protected cleanup requires verified recovery copies
 and unchanged inputs; uncertain results need review. Recording pauses automatic
 preparation, and transient safe failures have bounded retries.
+The older automatic startup repair is retired; protected cleanup uses the
+verified Smart Cleanup workflow.
 
 Meetings workspace behavior:
 

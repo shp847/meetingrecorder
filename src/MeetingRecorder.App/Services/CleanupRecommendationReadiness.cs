@@ -18,7 +18,19 @@ internal static class CleanupRecommendationReadiness
         var meetings = stems.Select(stem => records.GetValueOrDefault(stem)).ToArray();
         if (recommendation.Action == MeetingCleanupAction.RegenerateTranscript && meetings.Length == 1 && meetings[0] is { } missingTranscript)
         {
+            if (missingTranscript.RecoverySource is MeetingRecommendationAvailability.Invalid or MeetingRecommendationAvailability.TooLarge)
+                return recommendation with { CanApplyAutomatically = false, Description =
+                    missingTranscript.RecoverySource == MeetingRecommendationAvailability.Invalid
+                        ? "A source audio file is damaged or is not a readable WAV file. Review the original audio."
+                        : "The combined source audio is too large for automatic WAV processing. Review the original audio." };
+            if (missingTranscript.RecoveryInputsWithinConfiguredFolders == false)
+                return recommendation with { CanApplyAutomatically = false,
+                    Description = "Source audio is outside the configured meeting folders. Review the source before retrying." };
             var safe = missingTranscript.RecoverySource == MeetingRecommendationAvailability.Available &&
+                missingTranscript.RecoveryInputsWithinConfiguredFolders == true &&
+                (string.IsNullOrWhiteSpace(missingTranscript.ManifestPath) ||
+                 missingTranscript.ManifestState == MeetingRecorder.Core.Domain.SessionState.Failed &&
+                 missingTranscript.TranscriptionStage == MeetingRecorder.Core.Domain.StageExecutionState.Failed) &&
                 string.IsNullOrWhiteSpace(missingTranscript.MarkdownPath) && string.IsNullOrWhiteSpace(missingTranscript.JsonPath) &&
                 string.IsNullOrWhiteSpace(missingTranscript.ReadyMarkerPath);
             return safe ? recommendation : recommendation with

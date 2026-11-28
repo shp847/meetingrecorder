@@ -7,6 +7,24 @@ namespace MeetingRecorder.Core.Tests;
 
 public sealed class CleanupRecommendationReadinessTests
 {
+    [Theory]
+    [InlineData(MeetingRecommendationAvailability.Available, false, "outside")]
+    [InlineData(MeetingRecommendationAvailability.Invalid, true, "damaged")]
+    [InlineData(MeetingRecommendationAvailability.TooLarge, true, "too large")]
+    public void TranscriptRecovery_RequiresUsableAudioWithinMeetingFolders(
+        MeetingRecommendationAvailability source, bool withinFolders, string explanation)
+    {
+        var meeting = new MeetingOutputRecord("stem", "Meeting", DateTimeOffset.UtcNow, MeetingPlatform.Teams,
+            null, null, null, null, null, "manifest", SessionState.Failed, [], false, null,
+            RecoverySource: source, TranscriptionStage: StageExecutionState.Failed,
+            RecoveryInputsWithinConfiguredFolders: withinFolders);
+        var recommendation = new MeetingCleanupRecommendation("recovery", MeetingCleanupAction.RegenerateTranscript,
+            MeetingCleanupConfidence.High, "Recover", "description", "stem", ["stem"], true, null, null);
+        var projected = CleanupRecommendationReadiness.Project(recommendation, meeting);
+        Assert.False(projected.CanApplyAutomatically);
+        Assert.Contains(explanation, projected.Description, StringComparison.OrdinalIgnoreCase);
+    }
+
     [Fact]
     public async Task Merge_Requires_Recovery_Artifacts_For_Every_Meeting()
     {

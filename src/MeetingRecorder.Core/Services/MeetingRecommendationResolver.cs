@@ -15,6 +15,8 @@ public enum MeetingRecommendationAvailability
     Missing = 2,
     Disabled = 3,
     Stale = 4,
+    Invalid = 5,
+    TooLarge = 6,
 }
 
 public enum MeetingRecommendationProcessingState
@@ -106,6 +108,7 @@ public sealed record MeetingRecommendationInput(
     /// </summary>
     public MeetingPresentationState? PresentationState { get; init; }
     public StageExecutionState? TranscriptionStage { get; init; }
+    public bool? RecoveryInputsWithinConfiguredFolders { get; init; }
 }
 
 public sealed record MeetingPrimaryRecommendation(
@@ -209,9 +212,22 @@ public sealed class MeetingRecommendationResolver
         }
         if (transcriptNeedsRecovery)
         {
+            if (input.RecoverableSource == MeetingRecommendationAvailability.Available && input.RecoveryInputsWithinConfiguredFolders == false)
+                return Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Blocked,
+                    "Review source audio", "Source audio is outside the configured meeting folders, so automatic recovery needs review.",
+                    MeetingRecommendationSeverity.High, MeetingRecommendationActionTarget.MeetingDetails,
+                    eligible: true, blockReason: "Review the source location before retrying.", reasonCode: "source-outside-meeting-folders");
             return input.RecoverableSource switch
             {
                 MeetingRecommendationAvailability.Available => ResolveRecoverySetup(input, evaluatedAtUtc),
+                MeetingRecommendationAvailability.Invalid => Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Blocked,
+                    "Review source audio", "A source audio file is damaged or is not a readable WAV file.",
+                    MeetingRecommendationSeverity.High, MeetingRecommendationActionTarget.MeetingDetails,
+                    eligible: true, blockReason: "Review the original audio before retrying.", reasonCode: "source-invalid"),
+                MeetingRecommendationAvailability.TooLarge => Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Blocked,
+                    "Review source audio", "The combined source audio is too large for automatic WAV processing.",
+                    MeetingRecommendationSeverity.High, MeetingRecommendationActionTarget.MeetingDetails,
+                    eligible: true, blockReason: "Review the original audio before retrying.", reasonCode: "source-too-large"),
                 MeetingRecommendationAvailability.Missing or MeetingRecommendationAvailability.Disabled => Build(
                     input,
                     evaluatedAtUtc,

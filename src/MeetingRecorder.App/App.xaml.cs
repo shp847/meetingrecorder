@@ -175,8 +175,6 @@ public partial class App : Application
 
         TranscriptSidecarLayoutMigrationResult? transcriptSidecarMigrationResult = null;
         Exception? transcriptSidecarMigrationFailure = null;
-        PublishedMeetingRepairResult? publishedMeetingRepairResult = null;
-        Exception? publishedMeetingRepairFailure = null;
         GeneratedArchiveBackupRetentionCleanupResult? generatedArchiveBackupCleanupResult = null;
         Exception? generatedArchiveBackupCleanupFailure = null;
 
@@ -205,38 +203,6 @@ public partial class App : Application
         if (transcriptSidecarMigrationFailure is not null)
         {
             _logger?.Log($"Transcript sidecar migration failed: {transcriptSidecarMigrationFailure}");
-        }
-
-        try
-        {
-            var isDiarizationReady = new DiarizationAssetCatalogService()
-                .InspectInstalledAssets(config.DiarizationAssetPath)
-                .IsReady;
-            publishedMeetingRepairResult = await Task.Run(
-                () => PublishedMeetingRepairService.RepairKnownIssuesAsync(
-                    config.AudioOutputDir,
-                    config.TranscriptOutputDir,
-                    AppDataPaths.GetAppRoot(),
-                    isDiarizationReady));
-        }
-        catch (Exception exception)
-        {
-            publishedMeetingRepairFailure = exception;
-        }
-
-        if (publishedMeetingRepairResult is { AlreadyApplied: false } repairResult)
-        {
-            _logger?.Log(
-                $"Published meeting repair completed: mergedSplitPairCount={repairResult.MergedSplitPairCount}; archivedArtifactCount={repairResult.ArchivedArtifactCount}; queuedSpeakerLabelRepairCount={repairResult.QueuedSpeakerLabelRepairCount}; repairedBrowserTitleCount={repairResult.RepairedBrowserTitleCount}; archiveDirectory='{repairResult.ArchiveDirectory}'.");
-            if (repairResult.QueuedSpeakerLabelRepairCount > 0 && MainWindow is MainWindow mainWindow)
-            {
-                await mainWindow.ResumePendingProcessingAfterMaintenanceAsync(CancellationToken.None);
-            }
-        }
-
-        if (publishedMeetingRepairFailure is not null)
-        {
-            _logger?.Log($"Published meeting repair failed: {publishedMeetingRepairFailure}");
         }
 
         try

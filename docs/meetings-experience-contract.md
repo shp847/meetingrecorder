@@ -141,6 +141,11 @@ Unreadable cleanup history is reported and never replaced with an empty ledger.
 High-confidence protected work runs automatically only after current inputs and
 recovery copies pass verification. Missing-transcript recovery verifies the
 source and loads the configured local Whisper model in a short-lived worker.
+Unreadable or damaged WAV chunks, audio exceeding the WAV merge limit, and
+sources outside the configured meeting folders require review with the reason
+shown before automatic scheduling. Original files remain untouched.
+Legacy startup repair no longer changes published meetings outside this guarded
+cleanup workflow.
 Automatic attempts preserve prior failure history, keep original audio and work
 files, and never overwrite existing published audio or transcript artifacts.
 Queued work is completed only after the published transcript and ready marker

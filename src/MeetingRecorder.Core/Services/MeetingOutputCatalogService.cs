@@ -436,7 +436,8 @@ public sealed class MeetingOutputCatalogService
             .Select(record =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                return BuildRecord(record, manifestInfoByStem.TryGetValue(record.Stem, out var manifestInfo) ? manifestInfo : null);
+                return BuildRecord(record, manifestInfoByStem.TryGetValue(record.Stem, out var manifestInfo) ? manifestInfo : null,
+                    audioOutputDir, transcriptOutputDir, workDir);
             })
             .OrderByDescending(record => record.StartedAtUtc)
             .ThenBy(record => record.Stem, StringComparer.OrdinalIgnoreCase)
@@ -1683,10 +1684,14 @@ public sealed class MeetingOutputCatalogService
         }
     }
 
-    private static MeetingOutputRecord BuildRecord(MeetingOutputMutableRecord record, ManifestInfo? manifestInfo)
+    private static MeetingOutputRecord BuildRecord(MeetingOutputMutableRecord record, ManifestInfo? manifestInfo,
+        string audioOutputDir, string transcriptOutputDir, string? workDir)
     {
         var jsonMetadata = TryReadJsonMetadata(record.JsonPath);
         var manifestState = ResolveManifestState(record, manifestInfo);
+        var recoverySource = ResolveRecoverySource(record, manifestInfo);
+        var recoveryInputsWithinRoots = recoverySource == MeetingRecommendationAvailability.Available
+            ? RecoveryInputsWithinRoots(record, manifestInfo, audioOutputDir, transcriptOutputDir, workDir) : (bool?)null;
         var hasSpeakerLabels = manifestInfo?.ProcessingMetadata?.HasSpeakerLabels ?? jsonMetadata?.HasSpeakerLabels ?? false;
         var hasSuspiciousSpeakerLabels = hasSpeakerLabels && (jsonMetadata?.HasSuspiciousSpeakerLabels ?? false);
 
@@ -1717,9 +1722,10 @@ public sealed class MeetingOutputCatalogService
                 manifestInfo?.LoopbackCaptureSegments,
                 hasSuspiciousSpeakerLabels,
                 manifestInfo?.Origin,
-                ResolveRecoverySource(record, manifestInfo),
+                recoverySource,
                 manifestInfo?.TranscriptionStage,
-                ResolvePublishedTranscript(record, manifestInfo));
+                ResolvePublishedTranscript(record, manifestInfo),
+                recoveryInputsWithinRoots);
         }
 
         var fallbackTimestamp = record.AudioPath is not null
@@ -1747,9 +1753,17 @@ public sealed class MeetingOutputCatalogService
             manifestInfo?.LoopbackCaptureSegments,
             hasSuspiciousSpeakerLabels,
             manifestInfo?.Origin,
-            ResolveRecoverySource(record, manifestInfo),
+            recoverySource,
             manifestInfo?.TranscriptionStage,
-            ResolvePublishedTranscript(record, manifestInfo));
+            ResolvePublishedTranscript(record, manifestInfo),
+            recoveryInputsWithinRoots);
+    }
+
+    private static bool RecoveryInputsWithinRoots(MeetingOutputMutableRecord record, ManifestInfo? manifestInfo,
+        string audioOutputDir, string transcriptOutputDir, string? workDir)
+    {
+        var paths = (manifestInfo?.ProcessorSourcePaths ?? [record.AudioPath]).Concat([record.AudioPath, manifestInfo?.ManifestPath]);
+        return MeetingRecoverySourceInspector.InputsWithinRoots(paths, [audioOutputDir, transcriptOutputDir, workDir]);
     }
 
     private static MeetingRecommendationAvailability ResolvePublishedTranscript(MeetingOutputMutableRecord record, ManifestInfo? manifestInfo) =>
@@ -3772,7 +3786,8 @@ public sealed record MeetingOutputRecord(
     MeetingOrigin? Origin = null,
     MeetingRecommendationAvailability RecoverySource = MeetingRecommendationAvailability.Unknown,
     StageExecutionState? TranscriptionStage = null,
-    MeetingRecommendationAvailability PublishedTranscript = MeetingRecommendationAvailability.Unknown);
+    MeetingRecommendationAvailability PublishedTranscript = MeetingRecommendationAvailability.Unknown,
+    bool? RecoveryInputsWithinConfiguredFolders = null);
 
 public sealed record MergedMeetingResult(
     string ManifestPath,

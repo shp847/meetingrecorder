@@ -504,7 +504,11 @@ internal sealed class MeetingCleanupWorkLedgerService
 
     private static string SafeFailureDetail(string? detail) => IsTransientFailure(detail)
         ? "Temporary timeout or file access failure."
-        : "The requested work did not complete. Review the meeting and its local setup.";
+        : detail?.Contains("WAV file too large", StringComparison.OrdinalIgnoreCase) == true
+            ? "The combined source audio is too large for WAV processing. The original audio is preserved."
+            : detail?.Contains("no RIFF header", StringComparison.OrdinalIgnoreCase) == true
+                ? "A source audio file is damaged or is not a readable WAV file. The original audio is preserved."
+                : "The requested work did not complete. Review the meeting and its local setup.";
 
     public int ReleaseFailedSafeWork(IEnumerable<string> fingerprints)
     {

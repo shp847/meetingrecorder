@@ -34,10 +34,7 @@ internal static class AutomaticTranscriptRecoveryGuard
         var paths = sourcePaths.Concat(new[] { meeting.AudioPath, meeting.ManifestPath })
             .Where(path => !string.IsNullOrWhiteSpace(path)).Select(path => Path.GetFullPath(path!))
             .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        var roots = new[] { audioRoot, transcriptRoot, workRoot }.Where(root => !string.IsNullOrWhiteSpace(root))
-            .Select(root => Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar)
-            .ToArray();
-        if (paths.Length == 0 || paths.Any(path => !roots.Any(root => path.StartsWith(root, StringComparison.OrdinalIgnoreCase))))
+        if (!MeetingRecoverySourceInspector.InputsWithinRoots(paths, [audioRoot, transcriptRoot, workRoot]))
             throw new InvalidOperationException("Recovery inputs are outside the configured meeting folders.");
         if (MeetingRecoverySourceInspector.Inspect(meeting.AudioPath, manifest) != MeetingRecommendationAvailability.Available)
             throw new InvalidOperationException("Source audio is not ready for automatic recovery.");

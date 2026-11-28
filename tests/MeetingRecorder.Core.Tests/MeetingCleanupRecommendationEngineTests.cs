@@ -639,6 +639,23 @@ public sealed class MeetingCleanupRecommendationEngineTests : IDisposable
     }
 
     [Fact]
+    public async Task Analyze_KeepsDamagedAudioVisibleForReviewWithoutAutomaticRetry()
+    {
+        var audioPath = Path.Combine(_root, "broken-recovery.wav");
+        await File.WriteAllTextAsync(audioPath, "not a wave file");
+        var started = DateTimeOffset.Parse("2026-03-19T21:42:58Z");
+        var manifest = new MeetingSessionManifest { SessionId = "recovery", DetectedTitle = "Call",
+            StartedAtUtc = started, Platform = MeetingPlatform.Teams, State = SessionState.Failed,
+            RawChunkPaths = [audioPath], TranscriptionStatus = new("transcription", StageExecutionState.Failed, started, "failed") };
+        var inspection = CreateInspection("recovery-stem", "Call", started, MeetingPlatform.Teams,
+            TimeSpan.FromMinutes(1), null, null, manifest: manifest);
+        var recommendation = Assert.Single(MeetingCleanupRecommendationEngine.Analyze([inspection]),
+            item => item.Action == MeetingCleanupAction.RegenerateTranscript);
+        Assert.False(recommendation.CanApplyAutomatically);
+        Assert.Contains("damaged", recommendation.Description, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task Analyze_Returns_RegenerateTranscript_When_Audio_Exists_But_Transcript_Is_Missing()
     {
         var audioPath = Path.Combine(_root, "retry.wav");

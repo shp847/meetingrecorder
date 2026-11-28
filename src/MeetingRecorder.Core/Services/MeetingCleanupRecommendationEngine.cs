@@ -570,7 +570,10 @@ internal static class MeetingCleanupRecommendationEngine
             return null;
         }
 
-        if (MeetingRecoverySourceInspector.Inspect(inspection.Meeting.AudioPath, inspection.Manifest) != MeetingRecommendationAvailability.Available)
+        var recoverySource = inspection.Meeting.RecoverySource == MeetingRecommendationAvailability.Unknown
+            ? MeetingRecoverySourceInspector.Inspect(inspection.Meeting.AudioPath, inspection.Manifest)
+            : inspection.Meeting.RecoverySource;
+        if (recoverySource is not (MeetingRecommendationAvailability.Available or MeetingRecommendationAvailability.Invalid or MeetingRecommendationAvailability.TooLarge))
         {
             return null;
         }
@@ -588,9 +591,13 @@ internal static class MeetingCleanupRecommendationEngine
                 MeetingCleanupAction.RegenerateTranscript,
                 MeetingCleanupConfidence.High,
                 "Re-generate missing transcript",
-                $"Audio exists for '{inspection.Meeting.Title}', but transcript artifacts are missing.",
+                recoverySource == MeetingRecommendationAvailability.Invalid
+                    ? "A source audio file is damaged or is not a readable WAV file. Review the original audio."
+                    : recoverySource == MeetingRecommendationAvailability.TooLarge
+                        ? "The combined source audio is too large for automatic WAV processing. Review the original audio."
+                        : $"Audio exists for '{inspection.Meeting.Title}', but transcript artifacts are missing.",
                 [inspection.Meeting.Stem],
-                canApplyAutomatically: true,
+                canApplyAutomatically: recoverySource == MeetingRecommendationAvailability.Available,
                 suggestedTitle: null,
                 suggestedSplitPoint: null,
                 reasonCode: "regenerate-missing-transcript");

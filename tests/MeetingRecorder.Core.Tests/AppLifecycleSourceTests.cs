@@ -103,49 +103,28 @@ public sealed class AppLifecycleSourceTests
     }
 
     [Fact]
-    public void App_Startup_Runs_The_Versioned_Published_Meeting_Repair_Against_The_App_Data_Root()
+    public void App_Startup_DoesNotRunLegacyRepairOutsideVerifiedCleanup()
     {
         var sourcePath = TestRepositoryPaths.FromRoot("src", "MeetingRecorder.App", "App.xaml.cs");
         var source = File.ReadAllText(sourcePath);
 
-        Assert.Contains("PublishedMeetingRepairService.RepairKnownIssuesAsync(", source);
-        Assert.Contains("AppDataPaths.GetAppRoot()", source);
-        Assert.Contains("Published meeting repair completed:", source);
-        Assert.Contains("Published meeting repair failed:", source);
+        Assert.DoesNotContain("PublishedMeetingRepairService.RepairKnownIssuesAsync(", source);
     }
 
     [Fact]
-    public void App_Startup_Shows_The_Main_Window_Before_Running_Long_Post_Window_Repair_Work()
+    public void App_Startup_Shows_The_Main_Window_Before_Running_Post_Window_Migration()
     {
         var sourcePath = TestRepositoryPaths.FromRoot("src", "MeetingRecorder.App", "App.xaml.cs");
         var source = File.ReadAllText(sourcePath);
 
         var showIndex = source.IndexOf("mainWindow.Show();", StringComparison.Ordinal);
         var transcriptMigrationIndex = source.IndexOf("TranscriptSidecarLayoutMigrationService.Migrate(", StringComparison.Ordinal);
-        var publishedRepairIndex = source.IndexOf("PublishedMeetingRepairService.RepairKnownIssuesAsync(", StringComparison.Ordinal);
 
         Assert.True(showIndex >= 0, "Expected App startup to show the main window.");
         Assert.True(transcriptMigrationIndex >= 0, "Expected App startup to run transcript sidecar migration.");
-        Assert.True(publishedRepairIndex >= 0, "Expected App startup to run published meeting repair.");
         Assert.True(
             showIndex < transcriptMigrationIndex,
             "The main window should be shown before transcript sidecar migration runs so startup cannot strand a headless primary instance.");
-        Assert.True(
-            showIndex < publishedRepairIndex,
-            "The main window should be shown before published meeting repair runs so startup cannot strand a headless primary instance.");
-    }
-
-    [Fact]
-    public void App_Startup_Offloads_Post_Window_Published_Meeting_Repair_Work_From_The_Dispatcher()
-    {
-        var sourcePath = TestRepositoryPaths.FromRoot("src", "MeetingRecorder.App", "App.xaml.cs");
-        var source = File.ReadAllText(sourcePath);
-        var methodStart = source.IndexOf("private async Task RunPostWindowStartupMaintenanceAsync", StringComparison.Ordinal);
-        var methodEnd = source.IndexOf("protected override void OnExit", methodStart, StringComparison.Ordinal);
-        var methodBlock = source[methodStart..methodEnd];
-
-        Assert.Contains("publishedMeetingRepairResult = await Task.Run(", methodBlock);
-        Assert.DoesNotContain("publishedMeetingRepairResult = await PublishedMeetingRepairService.RepairKnownIssuesAsync(", methodBlock);
     }
 
     [Fact]
