@@ -2154,16 +2154,22 @@
                                                   Header="Automatic work, suggestions, and history">
                                             <StackPanel x:Name="MeetingsToolsMoreContent" Margin="0,10,0,0">
                                                 <Expander Header="Acknowledged records with unknown outcomes" Margin="0,0,0,12">
+                                                    <StackPanel>
                                                     <DataGrid x:Name="AcknowledgedAttentionDataGrid" Margin="0,8,0,0" Height="160"
                                                               AutoGenerateColumns="False" CanUserAddRows="False" IsReadOnly="True"
                                                               HeadersVisibility="Column" RowHeaderWidth="0"
-                                                              AutomationProperties.Name="Acknowledged records with unknown outcomes">
+                                                              AutomationProperties.Name="Acknowledged records with unknown outcomes"
+                                                              SelectionChanged="AcknowledgedAttentionDataGrid_OnSelectionChanged">
                                                         <DataGrid.Columns>
                                                             <DataGridTextColumn Header="Meeting" Binding="{Binding Meeting}" Width="140" />
                                                             <DataGridTextColumn Header="Outcome" Binding="{Binding Reason}" Width="240" />
                                                             <DataGridTextColumn Header="Evidence" Binding="{Binding Evidence}" Width="170" />
                                                         </DataGrid.Columns>
                                                     </DataGrid>
+                                                    <TextBlock x:Name="AcknowledgedAttentionDetailsTextBlock" Margin="0,8,0,0"
+                                                               TextWrapping="Wrap" Foreground="{StaticResource AppMutedTextBrush}"
+                                                               Text="Select a record to see its details." />
+                                                    </StackPanel>
                                                 </Expander>
                                             </StackPanel>
                                         </Expander>

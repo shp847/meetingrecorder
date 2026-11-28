@@ -698,12 +698,18 @@ internal static class WpfRenderHarness
                         var orphan = attention.Items.Cast<object>().Single(item =>
                             (string?)item.GetType().GetProperty("Meeting")!.GetValue(item) == "Unlinked record");
                         attention.SelectedItem = orphan;
+                        if (!RequireElement<TextBlock>(window, "MeetingAttentionActionStatusTextBlock").Text.Contains("Recorded detail: Unknown outcome", StringComparison.Ordinal))
+                            throw new InvalidOperationException("The selected unlinked record must expose its recorded details.");
                         var acknowledge = RequireElement<Button>(window, "AcknowledgeMeetingAttentionButton");
                         if (!acknowledge.IsEnabled) throw new InvalidOperationException("An unlinked unknown item must be acknowledgeable.");
                         acknowledge.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         if (attention.Items.Count != 1 || ledger.GetEntries().Single(entry => entry.Fingerprint == "unlinked").State != CleanupWorkState.AcknowledgedUnknown ||
                             RequireElement<DataGrid>(window, "AcknowledgedAttentionDataGrid").Items.Count != 1)
                             throw new InvalidOperationException("Acknowledgment must remove the attention item while preserving unknown history.");
+                        var acknowledged = RequireElement<DataGrid>(window, "AcknowledgedAttentionDataGrid");
+                        acknowledged.SelectedItem = acknowledged.Items[0];
+                        if (!RequireElement<TextBlock>(window, "AcknowledgedAttentionDetailsTextBlock").Text.Contains("Recorded detail: Unknown outcome", StringComparison.Ordinal))
+                            throw new InvalidOperationException("Acknowledged history must still expose the recorded details.");
                         RequireElement<Expander>(window, "MeetingsOtherActivityExpander").IsExpanded = true;
                         var review = RequireElement<Expander>(window, "LegacyMeetingCleanupReviewExpander");
                         review.IsExpanded = true;

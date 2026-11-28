@@ -1625,8 +1625,27 @@ public partial class MainWindow : Window
         MeetingAttentionActionStatusTextBlock.Text = selected is null
             ? "Select an item to see its available actions."
             : selected.CanAcknowledge
-                ? "This record is not linked to a current suggestion. Acknowledging keeps its outcome as unknown in history."
-                : "Open this item to review the meeting or suggested change.";
+                ? "This record is not linked to a current suggestion. Acknowledging keeps its outcome as unknown in history.\n" + DescribeAttentionEvidence(selected)
+                : "Open this item to review the meeting or suggested change.\n" + DescribeAttentionEvidence(selected);
+    }
+
+    private void AcknowledgedAttentionDataGrid_OnSelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (!_isUiReady) return;
+        AcknowledgedAttentionDetailsTextBlock.Text = AcknowledgedAttentionDataGrid.SelectedItem is MeetingAttentionRow selected
+            ? DescribeAttentionEvidence(selected)
+            : "Select a record to see its details.";
+    }
+
+    private static string DescribeAttentionEvidence(MeetingAttentionRow selected)
+    {
+        var entry = selected.Cleanup?.Entry;
+        if (entry is null) return selected.Evidence;
+        var details = new List<string> { selected.Evidence };
+        if (!string.IsNullOrWhiteSpace(entry.Detail)) details.Add("Recorded detail: " + entry.Detail);
+        if (entry.AffectedStems is { Count: > 0 }) details.Add("Meeting records: " + string.Join(", ", entry.AffectedStems));
+        if (!string.IsNullOrWhiteSpace(entry.ManifestPath)) details.Add("Work record: " + entry.ManifestPath);
+        return string.Join("\n", details);
     }
 
     private void OpenMeetingAttentionButton_OnClick(object sender, RoutedEventArgs e)
