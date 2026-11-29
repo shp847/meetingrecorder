@@ -427,12 +427,14 @@ public sealed class MeetingOutputCatalogService
     {
         cancellationToken.ThrowIfCancellationRequested();
         var pathsByStem = new Dictionary<string, MeetingOutputMutableRecord>(StringComparer.OrdinalIgnoreCase);
-        AddArtifacts(pathsByStem, audioOutputDir, cancellationToken);
-        AddArtifacts(pathsByStem, transcriptOutputDir, cancellationToken);
         var manifestInfoByStem = LoadManifestInfoByStem(workDir, cancellationToken);
+        var recoveredPortions = GetOwnedRecoveryPortions(audioOutputDir, transcriptOutputDir, manifestInfoByStem, cancellationToken);
+        var fragmentOutputs = FindAccidentalFragmentOutputs(audioOutputDir, workDir, manifestInfoByStem, recoveredPortions, cancellationToken);
+        AddArtifacts(pathsByStem, audioOutputDir, cancellationToken, recoveredPortions);
+        AddArtifacts(pathsByStem, transcriptOutputDir, cancellationToken, recoveredPortions);
         AddManifestOnlyRecords(pathsByStem, manifestInfoByStem, cancellationToken);
 
-        return pathsByStem.Values
+        return pathsByStem.Values.Where(record => !fragmentOutputs.Contains(record.Stem))
             .Select(record =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -1354,7 +1356,8 @@ public sealed class MeetingOutputCatalogService
     public async Task<string> CreateSyntheticManifestForPublishedMeetingAsync(
         MeetingOutputRecord record,
         string workDir,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? audioOutputDir = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
@@ -1366,6 +1369,20 @@ public sealed class MeetingOutputCatalogService
         if (string.IsNullOrWhiteSpace(workDir))
         {
             throw new ArgumentException("A work directory is required.", nameof(workDir));
+        }
+
+        // A stale catalog snapshot must not queue the app's own recovered portions as new meetings.
+        var fragmentDirectory = Path.GetDirectoryName(Path.GetFullPath(record.AudioPath));
+        var folderName = Path.GetFileName(fragmentDirectory);
+        const string recoverySuffix = " recovered portions";
+        if (!string.IsNullOrWhiteSpace(audioOutputDir) && folderName?.EndsWith(recoverySuffix, StringComparison.OrdinalIgnoreCase) == true &&
+            string.Equals(Path.GetFullPath(fragmentDirectory!), Path.GetFullPath(Path.Combine(audioOutputDir, folderName)), StringComparison.OrdinalIgnoreCase))
+        {
+            var ownerStem = folderName[..^recoverySuffix.Length];
+            var manifests = LoadManifestInfoByStem(workDir, cancellationToken);
+            if (manifests.TryGetValue(ownerStem, out var owner) && owner.RecoveryParts.Any(part =>
+                    string.Equals(part.FileName, Path.GetFileName(record.AudioPath), StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException("Recovered audio portions belong to their original meeting.");
         }
 
         if (!string.IsNullOrWhiteSpace(record.ManifestPath) && File.Exists(record.ManifestPath))
@@ -1642,7 +1659,105 @@ public sealed class MeetingOutputCatalogService
             splitPoint);
     }
 
-    private static void AddArtifacts(IDictionary<string, MeetingOutputMutableRecord> pathsByStem, string directory, CancellationToken cancellationToken)
+    private static HashSet<string> GetOwnedRecoveryPortions(string audioRoot, string transcriptRoot,
+        IReadOnlyDictionary<string, ManifestInfo> manifests, CancellationToken cancellationToken)
+    {
+        var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (stem, manifest) in manifests)
+        {
+            if (Path.GetFileName(stem) != stem) continue;
+            foreach (var part in manifest.RecoveryParts)
+            {
+                if (string.IsNullOrWhiteSpace(part.FileName) || Path.GetFileName(part.FileName) != part.FileName) continue;
+                result.Add(Path.GetFullPath(Path.Combine(audioRoot, stem + " recovered portions", part.FileName)));
+            }
+        }
+        // A published sidecar can retain ownership when its work manifest is gone.
+        if (!Directory.Exists(audioRoot)) return result;
+        foreach (var directory in Directory.EnumerateDirectories(audioRoot, "* recovered portions", SearchOption.TopDirectoryOnly))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var name = Path.GetFileName(directory);
+            const string suffix = " recovered portions";
+            if (!name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) continue;
+            var stem = name[..^suffix.Length];
+            var sidecar = Path.Combine(ArtifactPathBuilder.BuildTranscriptSidecarRoot(transcriptRoot), stem + ".json");
+            try
+            {
+                if (!File.Exists(sidecar) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(sidecar) ||
+                    new FileInfo(sidecar).Length > 64L * 1024 * 1024) continue;
+                using var document = JsonDocument.Parse(File.ReadAllText(sidecar));
+                if (!document.RootElement.TryGetProperty("partialAudioRecovery", out var partial) || partial.ValueKind != JsonValueKind.Object ||
+                    !(partial.TryGetProperty("Parts", out var parts) || partial.TryGetProperty("parts", out parts)) || parts.ValueKind != JsonValueKind.Array) continue;
+                foreach (var part in parts.EnumerateArray())
+                {
+                    if (part.ValueKind != JsonValueKind.Object ||
+                        !(part.TryGetProperty("FileName", out var file) || part.TryGetProperty("fileName", out file)) || file.ValueKind != JsonValueKind.String) continue;
+                    var filename = file.GetString();
+                    if (!string.IsNullOrWhiteSpace(filename) && Path.GetFileName(filename) == filename)
+                        result.Add(Path.GetFullPath(Path.Combine(directory, filename)));
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+            { /* Missing or untrusted metadata cannot hide other recordings. */ }
+        }
+        return result;
+    }
+
+    private static HashSet<string> FindAccidentalFragmentOutputs(string audioRoot, string? workRoot,
+        IReadOnlyDictionary<string, ManifestInfo> manifests, IReadOnlySet<string> portions, CancellationToken cancellationToken)
+    {
+        var ignored = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (portions.Count == 0 || string.IsNullOrWhiteSpace(workRoot)) return ignored;
+        var ledgerPath = Path.Combine(AppDataPaths.GetManagedAppRootForCurrentContext(), "cache", "meeting-cleanup-work-ledger-v1.json");
+        try
+        {
+            if (!File.Exists(ledgerPath) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(ledgerPath)) return ignored;
+            using var document = JsonDocument.Parse(File.ReadAllText(ledgerPath));
+            if (!document.RootElement.TryGetProperty("entries", out var entries) || entries.ValueKind != JsonValueKind.Array) return ignored;
+            var ledger = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var entry in entries.EnumerateArray())
+            {
+                if (!entry.TryGetProperty("fingerprint", out var fingerprint) || fingerprint.ValueKind != JsonValueKind.String ||
+                    !entry.TryGetProperty("manifestPath", out var manifest) || manifest.ValueKind != JsonValueKind.String ||
+                    !entry.TryGetProperty("action", out var action) || action.ValueKind != JsonValueKind.Number ||
+                    !action.TryGetInt32(out var actionValue) || actionValue != (int)MeetingCleanupAction.RegenerateTranscript ||
+                    !entry.TryGetProperty("recoveryVerified", out var verified) || verified.ValueKind != JsonValueKind.True) continue;
+                var key = fingerprint.GetString();
+                var path = manifest.GetString();
+                if (!string.IsNullOrWhiteSpace(key) && !string.IsNullOrWhiteSpace(path) &&
+                    MeetingRecoverySourceInspector.InputsWithinRoots([path], [workRoot])) ledger[key] = Path.GetFullPath(path);
+            }
+            if (ledger.Count == 0) return ignored;
+            var snapshots = new AutomaticMeetingRecoveryService().FindAsync(
+                MeetingCleanupExecutionService.GetArchiveRoot(audioRoot), cancellationToken).GetAwaiter().GetResult();
+            var byPath = manifests.ToLookup(item => Path.GetFullPath(item.Value.ManifestPath), StringComparer.OrdinalIgnoreCase);
+            foreach (var snapshot in snapshots)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (snapshot.Receipt.Action != nameof(MeetingCleanupAction.RegenerateTranscript) ||
+                    !ledger.TryGetValue(snapshot.Receipt.Fingerprint, out var manifestPath)) continue;
+                var names = snapshot.Receipt.Artifacts.Where(artifact => portions.Contains(artifact.OriginalPath))
+                    .Select(artifact => Path.GetFileNameWithoutExtension(artifact.OriginalPath))
+                    .Where(name => snapshot.Receipt.MeetingStems.Contains(name, StringComparer.OrdinalIgnoreCase))
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                if (names.Count == 0) continue;
+                foreach (var pair in byPath[manifestPath])
+                {
+                    var session = Path.GetFileName(Path.GetDirectoryName(pair.Value.ManifestPath));
+                    if (!pair.Value.IsImportedSource && session?.StartsWith("imported-", StringComparison.OrdinalIgnoreCase) == true &&
+                        names.Contains(pair.Value.Title)) ignored.Add(pair.Key);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or NotSupportedException)
+        { /* Uncertain provenance remains visible; no files are changed. */ }
+        return ignored;
+    }
+
+    private static void AddArtifacts(IDictionary<string, MeetingOutputMutableRecord> pathsByStem, string directory, CancellationToken cancellationToken,
+        IReadOnlySet<string> recoveredPortions)
     {
         if (!Directory.Exists(directory))
         {
@@ -1652,6 +1767,7 @@ public sealed class MeetingOutputCatalogService
         foreach (var path in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (recoveredPortions.Contains(Path.GetFullPath(path))) continue;
             var stem = Path.GetFileNameWithoutExtension(path);
             if (string.IsNullOrWhiteSpace(stem))
             {
@@ -1829,7 +1945,7 @@ public sealed class MeetingOutputCatalogService
         }
     }
 
-    private IDictionary<string, ManifestInfo> LoadManifestInfoByStem(string? workDir, CancellationToken cancellationToken)
+    private Dictionary<string, ManifestInfo> LoadManifestInfoByStem(string? workDir, CancellationToken cancellationToken)
     {
         var infoByStem = new Dictionary<string, ManifestInfo>(StringComparer.OrdinalIgnoreCase);
         if (string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir))
@@ -1867,7 +1983,8 @@ public sealed class MeetingOutputCatalogService
                         : MeetingRecommendationAvailability.Unknown,
                     MeetingRecoverySourceInspector.GetProcessorSourcePaths(null, manifest),
                     manifest.PartialAudioRecovery is not null,
-                    HasUsablePriorTranscript(manifest, manifestPath, stem, cancellationToken));
+                    HasUsablePriorTranscript(manifest, manifestPath, stem, cancellationToken),
+                    manifest.PartialAudioRecovery?.Parts ?? []);
                 if (!infoByStem.TryGetValue(stem, out var existing) || ShouldReplaceManifestInfo(existing, candidate))
                 {
                     infoByStem[stem] = candidate;
@@ -3709,7 +3826,8 @@ public sealed class MeetingOutputCatalogService
         MeetingRecommendationAvailability RecoverySource,
         string?[] ProcessorSourcePaths,
         bool IsPartialRecovery,
-        bool HasUsablePriorTranscript);
+        bool HasUsablePriorTranscript,
+        IReadOnlyList<PartialAudioRecoveryPart> RecoveryParts);
 
     private sealed record JsonTranscriptMetadata(
         string? Title,

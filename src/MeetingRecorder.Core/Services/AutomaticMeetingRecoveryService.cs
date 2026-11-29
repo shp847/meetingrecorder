@@ -206,7 +206,7 @@ public sealed class AutomaticMeetingRecoveryService
                     ? new CloudRecoveryCopyCache().Resolve("recovery-receipt:" + Path.GetFullPath(directory), path)
                     : path;
                 if (localPath is null) continue;
-                var receipt = JsonSerializer.Deserialize<AutomaticRecoveryReceipt>(await File.ReadAllTextAsync(localPath, cancellationToken), JsonOptions);
+                var receipt = JsonSerializer.Deserialize<AutomaticRecoveryReceipt>(await File.ReadAllTextAsync(localPath, cancellationToken).ConfigureAwait(false), JsonOptions);
                 if (receipt is null) continue;
                 if (!string.Equals(localPath, path, StringComparison.OrdinalIgnoreCase) &&
                     CloudRecoveryStateStore.Read(path, receipt.Fingerprint) is { } localState)

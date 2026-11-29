@@ -4819,7 +4819,8 @@ public partial class MainWindow : Window
             manifestPath = await _meetingOutputCatalogService.CreateSyntheticManifestForPublishedMeetingAsync(
                 meeting,
                 _liveConfig.Current.WorkDir,
-                cancellationToken);
+                cancellationToken,
+                _liveConfig.Current.AudioOutputDir);
             AppendActivity($"Created a synthetic work manifest for '{meeting.Title}' from the published audio file.");
         }
 

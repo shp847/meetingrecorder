@@ -9,6 +9,114 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class MeetingOutputCatalogServiceTests
 {
     [Fact]
+    public async Task ListMeetings_ExcludesOwnedRecoveryPortionsAndTheirAccidentalTranscripts()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        using var scope = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
+        try
+        {
+            var audio = Path.Combine(root, "Recordings");
+            var transcripts = Path.Combine(root, "Transcripts");
+            var work = Path.Combine(root, "work");
+            Directory.CreateDirectory(audio);
+            Directory.CreateDirectory(transcripts);
+            Directory.CreateDirectory(work);
+            var builder = new ArtifactPathBuilder();
+            var store = new SessionManifestStore(builder);
+            var owner = await store.CreateAsync(work, MeetingPlatform.Teams, "Original meeting", []);
+            var ownerPath = Path.Combine(work, owner.SessionId, "manifest.json");
+            var ownerStem = builder.BuildFileStem(owner.Platform, owner.StartedAtUtc, owner.DetectedTitle);
+            var partDirectory = Path.Combine(audio, ownerStem + " recovered portions");
+            Directory.CreateDirectory(partDirectory);
+            var fragment = Path.Combine(partDirectory, "0001-microphone.wav");
+            await File.WriteAllTextAsync(fragment, "source audio");
+            await File.WriteAllTextAsync(Path.Combine(audio, ownerStem + ".wav"), "owner audio");
+            owner = owner with { State = SessionState.Published, PartialAudioRecovery = new PartialAudioRecoveryInfo(
+                [new PartialAudioRecoveryPart("microphone", 0, "0001-microphone.wav", TimeSpan.Zero, TimeSpan.FromSeconds(1))], []) };
+            await store.SaveAsync(owner, ownerPath);
+            var staleRecord = new MeetingOutputRecord("0001-microphone", "0001-microphone", owner.StartedAtUtc,
+                MeetingPlatform.Teams, null, fragment, null, null, null, null, null, [], false, null);
+            var service = new MeetingOutputCatalogService(builder);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => service.CreateSyntheticManifestForPublishedMeetingAsync(staleRecord, work, audioOutputDir: audio));
+
+            var generated = owner with { SessionId = "imported-fixture", DetectedTitle = "0001-microphone",
+                StartedAtUtc = owner.StartedAtUtc.AddMinutes(1), PartialAudioRecovery = null };
+            var generatedRoot = Path.Combine(work, generated.SessionId);
+            Directory.CreateDirectory(generatedRoot);
+            var generatedPath = Path.Combine(generatedRoot, "manifest.json");
+            await store.SaveAsync(generated, generatedPath);
+            var generatedStem = builder.BuildFileStem(generated.Platform, generated.StartedAtUtc, generated.DetectedTitle);
+            await File.WriteAllTextAsync(Path.Combine(audio, generatedStem + ".wav"), "generated audio");
+            await File.WriteAllTextAsync(Path.Combine(transcripts, generatedStem + ".md"), "generated transcript");
+            var receipt = await new AutomaticMeetingRecoveryService().PrepareAsync(
+                MeetingCleanupExecutionService.GetArchiveRoot(audio), "fragment-recovery", "RegenerateTranscript", ["0001-microphone"], [fragment]);
+            var ledger = new MeetingRecorder.App.Services.MeetingCleanupWorkLedgerService();
+            ledger.Record(receipt.Receipt.Fingerprint, MeetingRecorder.App.Services.CleanupWorkState.Completed,
+                generatedPath, action: MeetingCleanupAction.RegenerateTranscript, recoveryVerified: true);
+
+            var legitimate = generated with { SessionId = "imported-legitimate", StartedAtUtc = owner.StartedAtUtc.AddMinutes(2) };
+            var legitimateRoot = Path.Combine(work, legitimate.SessionId);
+            Directory.CreateDirectory(legitimateRoot);
+            await store.SaveAsync(legitimate, Path.Combine(legitimateRoot, "manifest.json"));
+            var legitimateStem = builder.BuildFileStem(legitimate.Platform, legitimate.StartedAtUtc, legitimate.DetectedTitle);
+            await File.WriteAllTextAsync(Path.Combine(audio, legitimateStem + ".wav"), "legitimate meeting");
+
+            var unrelated = Path.Combine(audio, "other folder", "0002-system.wav");
+            Directory.CreateDirectory(Path.GetDirectoryName(unrelated)!);
+            await File.WriteAllTextAsync(unrelated, "unrelated meeting");
+            var extra = Path.Combine(partDirectory, "personal-recording.wav");
+            await File.WriteAllTextAsync(extra, "unrelated file");
+
+            var records = service.ListMeetings(audio, transcripts, work);
+            Assert.Contains(records, item => item.Stem == ownerStem);
+            Assert.Contains(records, item => item.AudioPath == unrelated);
+            Assert.Contains(records, item => item.AudioPath == extra);
+            Assert.Contains(records, item => item.Stem == legitimateStem);
+            Assert.DoesNotContain(records, item => item.AudioPath == fragment || item.Stem == generatedStem);
+            Assert.True(File.Exists(fragment));
+            Assert.True(File.Exists(Path.Combine(transcripts, generatedStem + ".md")));
+            var outsideFolder = Path.Combine(root, "other", ownerStem + " recovered portions");
+            Directory.CreateDirectory(outsideFolder);
+            var outsideAudio = Path.Combine(outsideFolder, "0001-microphone.wav");
+            await File.WriteAllTextAsync(outsideAudio, "independent recording");
+            var independent = staleRecord with { AudioPath = outsideAudio };
+            Assert.True(File.Exists(await service.CreateSyntheticManifestForPublishedMeetingAsync(independent, work, audioOutputDir: audio)));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task ListMeetings_UsesPublishedRecoveryMetadataWhenWorkManifestIsMissing()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var audio = Path.Combine(root, "Recordings");
+            var transcripts = Path.Combine(root, "Transcripts");
+            var sidecars = ArtifactPathBuilder.BuildTranscriptSidecarRoot(transcripts);
+            Directory.CreateDirectory(audio);
+            Directory.CreateDirectory(sidecars);
+            var builder = new ArtifactPathBuilder();
+            var owner = new MeetingSessionManifest { SessionId = "owner", Platform = MeetingPlatform.Teams,
+                StartedAtUtc = DateTimeOffset.UtcNow, DetectedTitle = "Original",
+                PartialAudioRecovery = new PartialAudioRecoveryInfo(
+                    [new PartialAudioRecoveryPart("system audio", 0, "0001-system.wav", TimeSpan.Zero, TimeSpan.FromSeconds(1))], []) };
+            var stem = builder.BuildFileStem(owner.Platform, owner.StartedAtUtc, owner.DetectedTitle);
+            var folder = Path.Combine(audio, stem + " recovered portions");
+            Directory.CreateDirectory(folder);
+            var fragment = Path.Combine(folder, "0001-system.wav");
+            await File.WriteAllTextAsync(fragment, "fragment");
+            await File.WriteAllTextAsync(Path.Combine(audio, stem + ".wav"), "audio");
+            await File.WriteAllTextAsync(Path.Combine(sidecars, stem + ".json"), new TranscriptRenderer().RenderJson(owner, []));
+            var records = new MeetingOutputCatalogService(builder).ListMeetings(audio, transcripts);
+            Assert.Single(records, item => item.Stem == stem);
+            Assert.DoesNotContain(records, item => item.AudioPath == fragment);
+            Assert.True(File.Exists(fragment));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task RenameMeetingAsync_Renames_All_Published_Artifacts_And_Updates_Transcript_Title()
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
