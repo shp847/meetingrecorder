@@ -84,7 +84,8 @@ internal static class PublishedSessionWorkCleanupService
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        if (manifest.State != SessionState.Published || manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true)
+        if (manifest.State != SessionState.Published || manifest.PartialAudioRecovery is not null ||
+            manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true)
         {
             return PublishedSessionWorkCleanupResult.Empty;
         }

@@ -42,6 +42,18 @@ public sealed class TranscriptRenderer
             metadataLines.Add($"- Detected audio source: {BuildDetectedAudioSourceMarkdown(manifest.DetectedAudioSource)}");
         }
 
+        if (!string.IsNullOrWhiteSpace(manifest.TranscriptRecoveryNote))
+            metadataLines.Add($"- Recovery note: {manifest.TranscriptRecoveryNote}");
+        if (manifest.PartialAudioRecovery is { } partial)
+        {
+            foreach (var gap in partial.Gaps)
+            {
+                var start = gap.Start is { } from ? from.ToString(@"hh\:mm\:ss") : "unknown";
+                var end = gap.End is { } to ? to.ToString(@"hh\:mm\:ss") : "unknown";
+                metadataLines.Add($"- Missing {gap.Track} portion {gap.Index + 1}: start {start}, end {end}.");
+            }
+        }
+
         var lines = new List<string>
         {
             $"# {manifest.DetectedTitle}",
@@ -57,6 +69,18 @@ public sealed class TranscriptRenderer
 
         lines.Add("## Transcript");
         lines.Add(string.Empty);
+
+        if (segments.Any(segment => segment.RecoveryPart is not null))
+        {
+            foreach (var segment in segments)
+            {
+                var time = segment.RecoveryTimestampRelative
+                    ? $"{segment.RecoveryPart} + {segment.Start:hh\\:mm\\:ss}"
+                    : $"{segment.RecoveryPart} · {segment.Start:hh\\:mm\\:ss}";
+                lines.Add($"[{time}] **{ResolveSpeakerLabel(segment, speakerCatalog, canonicalBySpeakerId)}:** {segment.Text}");
+            }
+            return string.Join(Environment.NewLine, lines);
+        }
 
         var paragraphs = TranscriptParagraphBuilder.Build(
             segments,
@@ -96,6 +120,8 @@ public sealed class TranscriptRenderer
             manifest.ProcessingMetadata?.SpeakerTurns ?? Array.Empty<SpeakerTurn>(),
             manifest.ProcessingMetadata?.DiarizationMetadata,
             manifest.ProcessingMetadata?.SpeakerClusterMerges ?? Array.Empty<SpeakerClusterMergeMetadata>(),
+            manifest.TranscriptRecoveryNote,
+            manifest.PartialAudioRecovery,
             segments.Select((segment, index) => new TranscriptDocumentSegment(
                 segment.Start,
                 segment.End,
@@ -103,7 +129,9 @@ public sealed class TranscriptRenderer
                 ResolveSpeakerLabel(segment, speakerCatalog, canonicalBySpeakerId),
                 segment.SpeakerLabel,
                 segment.Text,
-                ResolveSegmentId(segment, index))).ToArray());
+                ResolveSegmentId(segment, index),
+                segment.RecoveryPart,
+                segment.RecoveryTimestampRelative)).ToArray());
 
         return JsonSerializer.Serialize(payload, new JsonSerializerOptions
         {
@@ -132,6 +160,8 @@ public sealed class TranscriptRenderer
         [property: JsonPropertyName("speakerTurns")] IReadOnlyList<SpeakerTurn> SpeakerTurns,
         [property: JsonPropertyName("diarizationMetadata")] DiarizationMetadata? DiarizationMetadata,
         [property: JsonPropertyName("speakerClusterMerges")] IReadOnlyList<SpeakerClusterMergeMetadata> SpeakerClusterMerges,
+        [property: JsonPropertyName("transcriptRecoveryNote")] string? TranscriptRecoveryNote,
+        [property: JsonPropertyName("partialAudioRecovery")] PartialAudioRecoveryInfo? PartialAudioRecovery,
         [property: JsonPropertyName("segments")] IReadOnlyList<TranscriptDocumentSegment> Segments);
 
     private sealed record TranscriptDocumentSegment(
@@ -141,7 +171,9 @@ public sealed class TranscriptRenderer
         [property: JsonPropertyName("speakerLabel")] string? SpeakerLabel,
         [property: JsonPropertyName("displaySpeakerLabel")] string? DisplaySpeakerLabel,
         [property: JsonPropertyName("text")] string Text,
-        [property: JsonPropertyName("segmentId")] string SegmentId);
+        [property: JsonPropertyName("segmentId")] string SegmentId,
+        [property: JsonPropertyName("recoveryPart")] string? RecoveryPart,
+        [property: JsonPropertyName("recoveryTimestampRelative")] bool RecoveryTimestampRelative);
 
     private static string ResolveSegmentId(TranscriptSegment segment, int index)
     {

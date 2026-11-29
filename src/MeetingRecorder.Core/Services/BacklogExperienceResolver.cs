@@ -97,6 +97,9 @@ internal sealed class BacklogExperienceResolver
         var snapshot = input.LiveSnapshot ?? throw new ArgumentNullException(nameof(input.LiveSnapshot));
         if (IsSnapshotStale(snapshot.LastUpdatedAtUtc, input.NowUtc))
         {
+            if (!HasLiveQueueSignal(snapshot) && input.PersistedBacklog is not { HasBacklog: true } &&
+                input.Recovery?.RecommendationTarget != MeetingRecommendationActionTarget.SettingsSetup)
+                return BuildIdle();
             return BuildRefreshRequired(snapshot, input.PersistedBacklog);
         }
 
@@ -112,8 +115,8 @@ internal sealed class BacklogExperienceResolver
             return new BacklogExperienceState(
                 BacklogExperienceKind.RefreshRequired,
                 IsVisible: true,
-                "STATUS NEEDS REFRESH",
-                "Saved meeting records still show unfinished work. Refresh status before acting on the backlog.",
+                "CHECKING STATUS",
+                "Background work is being checked.",
                 input.PersistedBacklog.TotalRemainingCount,
                 null,
                 null,
@@ -121,19 +124,22 @@ internal sealed class BacklogExperienceResolver
                 "Current ETA unavailable until live status refreshes",
                 "Overall ETA unavailable until live status refreshes",
                 BacklogEtaConfidence.Unavailable,
-                BacklogRecoveryAction.RefreshStatus,
-                MeetingRecommendationActionTarget.CheckAgain,
-                "Refresh status",
+                BacklogRecoveryAction.None,
+                MeetingRecommendationActionTarget.None,
+                null,
                 null,
                 RetryEligible: false);
         }
 
-        if (input.Recovery is { HasFailedWork: true } recovery)
+        if (input.Recovery is { HasFailedWork: true, RecommendationTarget: MeetingRecommendationActionTarget.SettingsSetup } recovery)
         {
             return ResolveRecovery(recovery);
         }
 
-        return new BacklogExperienceState(
+        return BuildIdle();
+    }
+
+    private static BacklogExperienceState BuildIdle() => new(
             BacklogExperienceKind.Idle,
             IsVisible: false,
             "IDLE",
@@ -150,7 +156,6 @@ internal sealed class BacklogExperienceResolver
             null,
             null,
             RetryEligible: false);
-    }
 
     private static BacklogExperienceState ResolveLiveQueue(
         ProcessingQueueStatusSnapshot snapshot,
@@ -159,7 +164,13 @@ internal sealed class BacklogExperienceResolver
     {
         if (snapshot.CurrentStageState == StageExecutionState.Failed)
         {
-            return ResolveFailedStage(snapshot, nowUtc);
+            if (recovery is { HasFailedWork: true, RecommendationTarget: MeetingRecommendationActionTarget.SettingsSetup })
+                return ResolveRecovery(recovery);
+            if (snapshot.TotalRemainingCount == 0) return BuildIdle();
+            return new BacklogExperienceState(BacklogExperienceKind.Processing, true, "CHECKING STATUS",
+                "Background work is being checked.", snapshot.TotalRemainingCount, null, null, null,
+                "Current ETA unavailable", "Overall ETA unavailable", BacklogEtaConfidence.Unavailable,
+                BacklogRecoveryAction.None, MeetingRecommendationActionTarget.None, null, null, false);
         }
 
         if (snapshot.RunState == ProcessingQueueRunState.Paused)
@@ -194,7 +205,7 @@ internal sealed class BacklogExperienceResolver
         var etaConfidence = snapshot.CurrentItemEstimatedRemaining is not null || snapshot.OverallEstimatedRemaining is not null
             ? BacklogEtaConfidence.Measured
             : BacklogEtaConfidence.Unavailable;
-        var action = recovery is { HasFailedWork: true }
+        var action = recovery is { HasFailedWork: true, RecommendationTarget: MeetingRecommendationActionTarget.SettingsSetup }
             ? ResolveRecovery(recovery)
             : null;
         var detail = BuildLiveDetail(snapshot.CurrentTitle, stageText, elapsed, currentEta);
@@ -340,8 +351,8 @@ internal sealed class BacklogExperienceResolver
         return new BacklogExperienceState(
             BacklogExperienceKind.RefreshRequired,
             IsVisible: true,
-            "STATUS NEEDS REFRESH",
-            "Live queue status is stale. Refresh status before treating work as idle, complete, or delayed.",
+            "CHECKING STATUS",
+            "Background work is being checked.",
             count,
             null,
             null,
@@ -349,9 +360,9 @@ internal sealed class BacklogExperienceResolver
             "Current ETA unavailable because status is stale",
             "Overall ETA unavailable because status is stale",
             BacklogEtaConfidence.StatusStale,
-            BacklogRecoveryAction.RefreshStatus,
-            MeetingRecommendationActionTarget.CheckAgain,
-            "Refresh status",
+            BacklogRecoveryAction.None,
+            MeetingRecommendationActionTarget.None,
+            null,
             null,
             RetryEligible: false);
     }

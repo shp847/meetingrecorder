@@ -60,9 +60,18 @@ public sealed record MeetingSessionManifest
 
     public string? ErrorSummary { get; init; }
 
+    /// <summary>Visible provenance when an older transcript was recovered without verified source identity.</summary>
+    public string? TranscriptRecoveryNote { get; init; }
+
+    public PartialAudioRecoveryInfo? PartialAudioRecovery { get; init; }
+
     // Recorded only when the Teams accessibility tree proves this was playback.
     public TeamsRecordingPlaybackProvenance? TeamsRecordingPlayback { get; init; }
 }
+
+public sealed record PartialAudioRecoveryPart(string Track, int Index, string FileName, TimeSpan? Start, TimeSpan Duration);
+public sealed record PartialAudioRecoveryGap(string Track, int Index, TimeSpan? Start, TimeSpan? End);
+public sealed record PartialAudioRecoveryInfo(IReadOnlyList<PartialAudioRecoveryPart> Parts, IReadOnlyList<PartialAudioRecoveryGap> Gaps);
 
 public sealed record TeamsRecordingPlaybackProvenance(
     string RecordingId,

@@ -5,9 +5,11 @@ using System.Text;
 namespace MeetingRecorder.Core.Services;
 
 public sealed record AutomaticRecoveryArtifact(string OriginalPath, string BackupFile, long Length, string Sha256);
+public sealed record AutomaticMergeContext(string ArchiveDirectory, string SurvivingStem);
 public sealed record AutomaticRecoveryReceipt(
     int Version, string Fingerprint, string Action, IReadOnlyList<string> MeetingStems,
-    DateTimeOffset CreatedAtUtc, string State, IReadOnlyList<AutomaticRecoveryArtifact> Artifacts);
+    DateTimeOffset CreatedAtUtc, string State, IReadOnlyList<AutomaticRecoveryArtifact> Artifacts,
+    AutomaticMergeContext? MergeContext = null);
 public sealed record AutomaticRecoverySnapshot(string DirectoryPath, AutomaticRecoveryReceipt Receipt);
 public sealed record AutomaticRecoveryResult(IReadOnlyList<string> RestoredOriginals, IReadOnlyList<string> ConflictCopies);
 
@@ -45,7 +47,7 @@ public sealed class AutomaticMeetingRecoveryService
 
     public async Task<AutomaticRecoverySnapshot> PrepareAsync(
         string archiveRoot, string fingerprint, string action, IReadOnlyList<string> meetingStems,
-        IEnumerable<string> sourcePaths, CancellationToken cancellationToken = default)
+        IEnumerable<string> sourcePaths, CancellationToken cancellationToken = default, AutomaticMergeContext? mergeContext = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fingerprint);
         ArgumentException.ThrowIfNullOrWhiteSpace(action);
@@ -84,7 +86,7 @@ public sealed class AutomaticMeetingRecoveryService
             artifacts.Add(new AutomaticRecoveryArtifact(source, backupName, length, backupHash));
         }
 
-        var receipt = new AutomaticRecoveryReceipt(1, fingerprint, action, meetingStems.ToArray(), DateTimeOffset.UtcNow, "Prepared", artifacts);
+        var receipt = new AutomaticRecoveryReceipt(1, fingerprint, action, meetingStems.ToArray(), DateTimeOffset.UtcNow, "Prepared", artifacts, mergeContext);
         await WriteReceiptAsync(directory, receipt, cancellationToken);
         return new AutomaticRecoverySnapshot(directory, receipt);
     }
@@ -100,7 +102,8 @@ public sealed class AutomaticMeetingRecoveryService
         return true;
     }
 
-    public async Task<bool> CanRestoreAsync(AutomaticRecoverySnapshot snapshot, IEnumerable<string> allowedRoots, CancellationToken cancellationToken = default)
+    public async Task<bool> CanRestoreAsync(AutomaticRecoverySnapshot snapshot, IEnumerable<string> allowedRoots, CancellationToken cancellationToken = default,
+        IReadOnlyDictionary<string, string>? localBackups = null)
     {
         ValidateReceipt(snapshot);
         var roots = allowedRoots.Where(root => !string.IsNullOrWhiteSpace(root))
@@ -108,19 +111,20 @@ public sealed class AutomaticMeetingRecoveryService
             .ToArray();
         foreach (var item in snapshot.Receipt.Artifacts)
             if (!roots.Any(root => item.OriginalPath.StartsWith(root, StringComparison.OrdinalIgnoreCase)) ||
-                !await MatchesAsync(Path.Combine(snapshot.DirectoryPath, item.BackupFile), item, cancellationToken)) return false;
+                !await MatchesAsync(ResolveBackup(snapshot, item, localBackups), item, cancellationToken)) return false;
         return true;
     }
 
     public async Task<bool> AreCopiesVerifiedAsync(
-        AutomaticRecoverySnapshot snapshot, IReadOnlyDictionary<string, string> copies, CancellationToken cancellationToken = default)
+        AutomaticRecoverySnapshot snapshot, IReadOnlyDictionary<string, string> copies, CancellationToken cancellationToken = default,
+        IReadOnlyDictionary<string, string>? localBackups = null)
     {
         ValidateReceipt(snapshot);
         foreach (var item in snapshot.Receipt.Artifacts)
         {
             if (!copies.TryGetValue(item.OriginalPath, out var copy) ||
                 !await MatchesAsync(copy, item, cancellationToken) ||
-                !await MatchesAsync(Path.Combine(snapshot.DirectoryPath, item.BackupFile), item, cancellationToken)) return false;
+                !await MatchesAsync(ResolveBackup(snapshot, item, localBackups), item, cancellationToken)) return false;
         }
         return true;
     }
@@ -132,14 +136,19 @@ public sealed class AutomaticMeetingRecoveryService
         if (state is not ("Prepared" or "Dispatched" or "Completed" or "Restored" or "Review"))
             throw new ArgumentOutOfRangeException(nameof(state));
         var updated = snapshot.Receipt with { State = state };
-        await WriteReceiptAsync(snapshot.DirectoryPath, updated, cancellationToken);
+        var receiptPath = Path.Combine(snapshot.DirectoryPath, ReceiptFile);
+        if (File.Exists(receiptPath) && CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(receiptPath))
+            await CloudRecoveryStateStore.WriteAsync(receiptPath, updated.Fingerprint, state, cancellationToken);
+        else
+            await WriteReceiptAsync(snapshot.DirectoryPath, updated, cancellationToken);
         return snapshot with { Receipt = updated };
     }
 
     public async Task<AutomaticRecoveryResult> RestoreAsync(
-        AutomaticRecoverySnapshot snapshot, IEnumerable<string> allowedRoots, CancellationToken cancellationToken = default)
+        AutomaticRecoverySnapshot snapshot, IEnumerable<string> allowedRoots, CancellationToken cancellationToken = default,
+        IReadOnlyDictionary<string, string>? localBackups = null)
     {
-        if (!await CanRestoreAsync(snapshot, allowedRoots, cancellationToken))
+        if (!await CanRestoreAsync(snapshot, allowedRoots, cancellationToken, localBackups))
             throw new InvalidDataException("Recovery copy or original location cannot be verified.");
 
         var restored = new List<string>();
@@ -169,7 +178,7 @@ public sealed class AutomaticMeetingRecoveryService
             var temp = destination + ".recovery-" + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
-                await using (var input = new FileStream(Path.Combine(snapshot.DirectoryPath, item.BackupFile), FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true))
+                await using (var input = new FileStream(ResolveBackup(snapshot, item, localBackups), FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true))
                 await using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, true))
                     await input.CopyToAsync(output, cancellationToken);
                 if (!await MatchesAsync(temp, item, cancellationToken)) throw new IOException("Recovery copy did not verify.");
@@ -192,8 +201,16 @@ public sealed class AutomaticMeetingRecoveryService
             if (!File.Exists(path)) continue;
             try
             {
-                var receipt = JsonSerializer.Deserialize<AutomaticRecoveryReceipt>(await File.ReadAllTextAsync(path, cancellationToken), JsonOptions);
+                if (!MeetingRecoverySourceInspector.HasNoReparseAncestors(path, root)) continue;
+                var localPath = CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(path)
+                    ? new CloudRecoveryCopyCache().Resolve("recovery-receipt:" + Path.GetFullPath(directory), path)
+                    : path;
+                if (localPath is null) continue;
+                var receipt = JsonSerializer.Deserialize<AutomaticRecoveryReceipt>(await File.ReadAllTextAsync(localPath, cancellationToken), JsonOptions);
                 if (receipt is null) continue;
+                if (!string.Equals(localPath, path, StringComparison.OrdinalIgnoreCase) &&
+                    CloudRecoveryStateStore.Read(path, receipt.Fingerprint) is { } localState)
+                    receipt = receipt with { State = localState };
                 var snapshot = new AutomaticRecoverySnapshot(directory, receipt);
                 ValidateReceipt(snapshot);
                 snapshots.Add(snapshot);
@@ -222,8 +239,20 @@ public sealed class AutomaticMeetingRecoveryService
             throw new InvalidDataException("Recovery receipt is invalid.");
     }
 
+    private static string ResolveBackup(AutomaticRecoverySnapshot snapshot, AutomaticRecoveryArtifact item,
+        IReadOnlyDictionary<string, string>? localBackups)
+    {
+        var original = Path.Combine(snapshot.DirectoryPath, item.BackupFile);
+        if (localBackups is null || !localBackups.TryGetValue(original, out var copy)) return original;
+        var root = CloudRecoveryCopyCache.GetDefaultRoot();
+        if (!MeetingRecoverySourceInspector.InputsWithinRoots([copy], [root]) ||
+            !MeetingRecoverySourceInspector.HasNoReparseAncestors(copy, root) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(copy))
+            throw new InvalidDataException("A local recovery copy is not in the recovery cache.");
+        return copy;
+    }
+
     private static async Task<bool> MatchesAsync(string path, AutomaticRecoveryArtifact artifact, CancellationToken cancellationToken) =>
-        File.Exists(path) && new FileInfo(path).Length == artifact.Length &&
+        File.Exists(path) && !CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(path) && new FileInfo(path).Length == artifact.Length &&
         string.Equals(await HashAsync(path, cancellationToken), artifact.Sha256, StringComparison.OrdinalIgnoreCase);
 
     private static async Task<string> HashAsync(string path, CancellationToken cancellationToken)

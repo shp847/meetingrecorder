@@ -39,6 +39,12 @@ public sealed record TranscriptSegment
     [JsonPropertyName("segmentId")]
     public string? SegmentId { get; init; }
 
+    [JsonPropertyName("recoveryPart")]
+    public string? RecoveryPart { get; init; }
+
+    [JsonPropertyName("recoveryTimestampRelative")]
+    public bool RecoveryTimestampRelative { get; init; }
+
     [JsonIgnore]
     public string? SourceSpeakerLabel { get; init; }
 

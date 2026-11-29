@@ -31,7 +31,8 @@ internal sealed record CleanupWorkLedgerEntry(
     bool RecoveryVerified = false,
     string? FailureInputRevision = null,
     bool PublishedRecoveryAttempted = false,
-    string? AcknowledgedEvidenceRevision = null);
+    string? AcknowledgedEvidenceRevision = null,
+    int RecoveryPolicyVersion = 0);
 
 internal sealed record CleanupWorkLedgerDocument(IReadOnlyList<CleanupWorkLedgerEntry> Entries);
 
@@ -175,6 +176,52 @@ internal sealed class MeetingCleanupWorkLedgerService
         }
     }
 
+    /// <summary>Reconsider older transcript failures once when new recovery rules make the current inputs safe.</summary>
+    public int ReconsiderLegacyTranscriptRecovery(IEnumerable<MeetingCleanupRecommendation> recommendations)
+    {
+        const int currentPolicyVersion = 1;
+        var candidates = recommendations.Where(item => item.Action == MeetingCleanupAction.RegenerateTranscript &&
+                item.Confidence == MeetingCleanupConfidence.High && item.CanApplyAutomatically)
+            .GroupBy(item => item.Fingerprint, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+        lock (_gate)
+        {
+            if (_loadFailed) return 0;
+            var count = 0;
+            foreach (var (key, recommendation) in candidates)
+            {
+                if (!Load().TryGetValue(key, out var entry) ||
+                    !(entry.Action == MeetingCleanupAction.RegenerateTranscript || entry.Action is null &&
+                        key.StartsWith("RegenerateTranscript|", StringComparison.Ordinal)) ||
+                    entry.State is not (CleanupWorkState.Failed or CleanupWorkState.ManualReview or CleanupWorkState.AcknowledgedUnknown) ||
+                    entry.RecoveryPolicyVersion >= currentPolicyVersion) continue;
+                _entries![key] = entry with { State = CleanupWorkState.Pending, RecoveryPolicyVersion = currentPolicyVersion,
+                    Action = MeetingCleanupAction.RegenerateTranscript, AffectedStems = recommendation.RelatedStems,
+                    UpdatedAtUtc = DateTimeOffset.UtcNow };
+                count++;
+            }
+            if (count > 0) Save();
+            return count;
+        }
+    }
+
+    public bool TryReserveStagedPartialRecovery(string fingerprint, DateTimeOffset expectedUpdatedAtUtc, DateTimeOffset nowUtc)
+    {
+        var delays = new[] { TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(30) };
+        lock (_gate)
+        {
+            if (!Load().TryGetValue(fingerprint, out var entry) || entry.UpdatedAtUtc != expectedUpdatedAtUtc ||
+                entry.Action != MeetingCleanupAction.RegenerateTranscript || !entry.RecoveryVerified ||
+                entry.State is not (CleanupWorkState.Failed or CleanupWorkState.ManualReview or CleanupWorkState.Pending) ||
+                entry.AutomaticRetryCount < 0 || entry.AutomaticRetryCount >= delays.Length ||
+                entry.State != CleanupWorkState.Pending && nowUtc - entry.UpdatedAtUtc < delays[entry.AutomaticRetryCount]) return false;
+            _entries![fingerprint] = entry with { State = CleanupWorkState.Pending, UpdatedAtUtc = nowUtc,
+                AutomaticRetryCount = entry.AutomaticRetryCount + 1, Detail = "Continuing a verified incomplete recovery." };
+            Save();
+            return true;
+        }
+    }
+
     public void Record(
         string fingerprint,
         CleanupWorkState state,
@@ -208,7 +255,8 @@ internal sealed class MeetingCleanupWorkLedgerService
                 state == CleanupWorkState.Failed && previous?.State != CleanupWorkState.Failed
                     ? null : previous?.FailureInputRevision,
                 previous?.PublishedRecoveryAttempted ?? false,
-                previous?.AcknowledgedEvidenceRevision);
+                previous?.AcknowledgedEvidenceRevision,
+                previous?.RecoveryPolicyVersion ?? 0);
             Save();
         }
     }

@@ -12,7 +12,8 @@ public sealed record SessionProcessingInput(
     string AudioPath,
     TimeSpan? Duration,
     string? ImportJobPath = null,
-    ExternalAudioImportJob? ImportJob = null);
+    ExternalAudioImportJob? ImportJob = null,
+    bool IsRecoveredMerge = false);
 
 public enum SessionProcessingInputKind
 {
@@ -43,6 +44,20 @@ public sealed class SessionProcessingInputResolver
         if (manifest.ImportedSourceAudio is not null)
         {
             return await ResolveImportedAsync(manifest, manifestPath, cancellationToken);
+        }
+
+        manifest = new CloudRecoveryCopyCache().ResolveInputs(manifest);
+
+        if (manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true &&
+            !string.IsNullOrWhiteSpace(manifest.MergedAudioPath))
+        {
+            var selected = MeetingRecoverySourceInspector.GetProcessorSourcePaths(null, manifest);
+            var sessionRoot = Path.GetDirectoryName(manifestPath);
+            if (selected.Length == 1 && string.Equals(selected[0], manifest.MergedAudioPath, StringComparison.OrdinalIgnoreCase) &&
+                MeetingRecoverySourceInspector.InputsWithinRoots(selected, [sessionRoot, CloudRecoveryCopyCache.GetDefaultRoot()]) &&
+                MeetingRecoverySourceInspector.InspectPaths(selected) == MeetingRecommendationAvailability.Available)
+                return new SessionProcessingInput(SessionProcessingInputKind.CapturedAudio, manifest.MergedAudioPath, null,
+                    IsRecoveredMerge: manifest.RawChunkPaths.Count > 0 || manifest.MicrophoneCaptureSegments.Count > 0);
         }
 
         if (manifest.RawChunkPaths.Count > 0 || manifest.MicrophoneCaptureSegments.Count > 0)

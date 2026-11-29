@@ -54,6 +54,17 @@ public sealed class OngoingMeetingHealEligibilityTests
     }
 
     [Fact]
+    public void PartialRecoveryIsNotMergedAsACompleteRecording()
+    {
+        var identity = Identity("a");
+        var candidate = Candidate(identity, identity);
+        candidate = candidate with { Predecessor = candidate.Predecessor with
+            { PartialAudioRecovery = new PartialAudioRecoveryInfo([], []) } };
+        Assert.Equal(OngoingMeetingHealEligibility.ActiveOrIncomplete,
+            new OngoingMeetingHealEligibilityResolver().Evaluate(candidate, Now));
+    }
+
+    [Fact]
     public void Admitted_Pair_Is_Not_Admitted_Twice()
     {
         var identity = Identity("a");

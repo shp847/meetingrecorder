@@ -71,11 +71,14 @@ internal static class MeetingCleanupRecommendationEngine
         }
 
         var recommendations = new List<MeetingCleanupRecommendation>();
-        var blockedStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var blockedStems = inspections.Where(item => item.Meeting.IsPartialRecovery || item.Meeting.RecoveredTranscriptWithoutAudio ||
+                item.Manifest?.PartialAudioRecovery is not null)
+            .Select(item => item.Meeting.Stem).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var byStem = inspections.ToDictionary(item => item.Meeting.Stem, StringComparer.OrdinalIgnoreCase);
 
         foreach (var inspection in inspections)
         {
+            if (blockedStems.Contains(inspection.Meeting.Stem)) continue;
             var archiveRecommendation = TryBuildArchiveRecommendation(inspection);
             if (archiveRecommendation is null)
             {
@@ -565,7 +568,7 @@ internal static class MeetingCleanupRecommendationEngine
     private static MeetingCleanupRecommendation? TryBuildRegenerateRecommendation(MeetingInspectionRecord inspection)
     {
         if (inspection.Manifest?.State == SessionState.Failed &&
-            inspection.Manifest.TranscriptionStatus.State != StageExecutionState.Failed)
+            inspection.Manifest.TranscriptionStatus.State is not (StageExecutionState.Failed or StageExecutionState.Succeeded))
         {
             return null;
         }
@@ -573,7 +576,7 @@ internal static class MeetingCleanupRecommendationEngine
         var recoverySource = inspection.Meeting.RecoverySource == MeetingRecommendationAvailability.Unknown
             ? MeetingRecoverySourceInspector.Inspect(inspection.Meeting.AudioPath, inspection.Manifest)
             : inspection.Meeting.RecoverySource;
-        if (recoverySource is not (MeetingRecommendationAvailability.Available or MeetingRecommendationAvailability.Invalid or MeetingRecommendationAvailability.TooLarge))
+        if (recoverySource is not (MeetingRecommendationAvailability.Available or MeetingRecommendationAvailability.Partial or MeetingRecommendationAvailability.Invalid or MeetingRecommendationAvailability.TooLarge))
         {
             return null;
         }
@@ -597,7 +600,7 @@ internal static class MeetingCleanupRecommendationEngine
                         ? "The combined source audio is too large for automatic WAV processing. Review the original audio."
                         : $"Audio exists for '{inspection.Meeting.Title}', but transcript artifacts are missing.",
                 [inspection.Meeting.Stem],
-                canApplyAutomatically: recoverySource == MeetingRecommendationAvailability.Available,
+                canApplyAutomatically: recoverySource is MeetingRecommendationAvailability.Available or MeetingRecommendationAvailability.Partial,
                 suggestedTitle: null,
                 suggestedSplitPoint: null,
                 reasonCode: "regenerate-missing-transcript");

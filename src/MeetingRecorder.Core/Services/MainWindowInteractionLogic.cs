@@ -211,7 +211,8 @@ internal sealed record MeetingTranscriptSegmentRow(
     string? SourceSegmentId = null,
     string? SelectionCorrectionId = null,
     int SourceTextOffset = 0,
-    string? InlineRenameSpeakerId = null)
+    string? InlineRenameSpeakerId = null,
+    string? RecoveryPart = null)
 {
     public bool CanOpenSpeakerReview => BlockParts is { Count: > 0 } && AttributionState == EffectiveSegmentAttributionState.Override
         ? !string.IsNullOrWhiteSpace(InlineRenameSpeakerId)

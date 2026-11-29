@@ -618,6 +618,15 @@ public sealed class MeetingCleanupRecommendationEngineTests : IDisposable
     }
 
     [Fact]
+    public void PartialRecoveryIsNeverAutomaticallyMergedArchivedOrSpeakerLabeledAsFullAudio()
+    {
+        var inspection = CreateInspection("partial", "Test", DateTimeOffset.UtcNow, MeetingPlatform.Teams,
+            TimeSpan.FromSeconds(3), Path.Combine(_root, "partial.wav"), Path.Combine(_root, "partial.md"));
+        var partial = inspection with { Meeting = inspection.Meeting with { IsPartialRecovery = true }, IsDiarizationReady = true };
+        Assert.Empty(MeetingCleanupRecommendationEngine.Analyze([partial]));
+    }
+
+    [Fact]
     public async Task Analyze_OffersRecoveryForFailedManifestWithReadableRawAudio()
     {
         var audioPath = Path.Combine(_root, "raw-recovery.wav");
@@ -634,7 +643,11 @@ public sealed class MeetingCleanupRecommendationEngineTests : IDisposable
 
         var notTranscription = inspection with { Manifest = manifest with
             { TranscriptionStatus = new("transcription", StageExecutionState.Succeeded, started, null) } };
-        Assert.DoesNotContain(MeetingCleanupRecommendationEngine.Analyze([notTranscription]),
+        Assert.True(Assert.Single(MeetingCleanupRecommendationEngine.Analyze([notTranscription]),
+            item => item.Action == MeetingCleanupAction.RegenerateTranscript).CanApplyAutomatically);
+        var unknownStage = inspection with { Manifest = manifest with
+            { TranscriptionStatus = new("transcription", StageExecutionState.NotStarted, started, null) } };
+        Assert.DoesNotContain(MeetingCleanupRecommendationEngine.Analyze([unknownStage]),
             item => item.Action == MeetingCleanupAction.RegenerateTranscript);
     }
 

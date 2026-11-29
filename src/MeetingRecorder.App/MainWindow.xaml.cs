@@ -191,6 +191,7 @@ public partial class MainWindow : Window
     private string? _lastCleanupSchedulerStatusLog;
     private string? _lastCleanupSchedulerDispatchDetail;
     private MeetingAttentionRow[] _meetingAttentionRows = [];
+    private MeetingAttentionRow[] _meetingHistoryRows = [];
     private CleanupSchedulerDispatchRequest? _pendingCleanupSchedulerDispatch;
     private bool _isDeletingMeetings;
     private bool _isArchivingMeetings;
@@ -212,6 +213,10 @@ public partial class MainWindow : Window
     private bool _isStartupWarmupQueued;
     private bool _isDeferredStartupMaintenanceQueued;
     private bool _automaticRecoveryPending = true;
+    private bool _cloudRecoveryInProgress;
+    private bool _partialRecoveryResumeInProgress;
+    private bool _transcriptOnlyRecoveryInProgress;
+    private bool _backgroundRecoverySequenceInProgress;
     private bool _isReconcilingAutomaticRecovery;
     private bool _isDeferredMeetingsRefreshQueued;
     private bool _isBackgroundCleanupCatalogRefresh;
@@ -793,8 +798,26 @@ public partial class MainWindow : Window
             if (snapshot.Receipt.State is not ("Prepared" or "Dispatched")) continue;
             try
             {
+                if (action == MeetingCleanupAction.Archive &&
+                    InterruptedMergeRecoveryPolicy.HasManualArchiveReceipt(archiveRoot, snapshot.Receipt.MeetingStems)) continue;
+                if (action == MeetingCleanupAction.Merge)
+                {
+                    var decision = await InterruptedMergeRecoveryPolicy.EvaluateAsync(snapshot, archiveRoot,
+                        _liveConfig.Current.AudioOutputDir, _liveConfig.Current.TranscriptOutputDir,
+                        _automaticMeetingRecoveryService, cancellationToken);
+                    if (decision == InterruptedMergeRecoveryDecision.Hold) continue;
+                    if (decision == InterruptedMergeRecoveryDecision.MergeAlreadyCompleted)
+                    {
+                        await _automaticMeetingRecoveryService.SetStateAsync(snapshot, "Completed", cancellationToken);
+                        _meetingCleanupWorkLedgerService.Record(snapshot.Receipt.Fingerprint, CleanupWorkState.Completed,
+                            action: action, affectedStems: snapshot.Receipt.MeetingStems);
+                        continue;
+                    }
+                }
+                var localBackups = action == MeetingCleanupAction.Merge
+                    ? InterruptedMergeRecoveryPolicy.TryGetLocalBackups(snapshot, archiveRoot) : null;
                 var result = await _automaticMeetingRecoveryService.RestoreAsync(snapshot,
-                    [_liveConfig.Current.AudioOutputDir, _liveConfig.Current.TranscriptOutputDir], cancellationToken);
+                    [_liveConfig.Current.AudioOutputDir, _liveConfig.Current.TranscriptOutputDir], cancellationToken, localBackups);
                 var requiresReview = result.ConflictCopies.Count > 0;
                 await _automaticMeetingRecoveryService.SetStateAsync(snapshot, requiresReview ? "Review" : "Restored", cancellationToken);
                 _meetingCleanupWorkLedgerService.Record(snapshot.Receipt.Fingerprint,
@@ -1143,6 +1166,7 @@ public partial class MainWindow : Window
     {
         var shouldRun = _latestProcessingQueueStatusSnapshot.TotalRemainingCount > 0 ||
                         _latestProcessingQueueStatusSnapshot.RunState is ProcessingQueueRunState.Processing or ProcessingQueueRunState.Paused or ProcessingQueueRunState.Queued ||
+                        BuildPersistedProcessingBacklogState() is { HasBacklog: true } ||
                         BuildBacklogRecoveryMetadata() is not null;
         if (shouldRun)
         {
@@ -1218,11 +1242,7 @@ public partial class MainWindow : Window
     private BacklogRecoveryMetadata? BuildBacklogRecoveryMetadata()
     {
         var row = _allMeetingRows
-            .Where(candidate => candidate.PrimaryRecommendation.Kind is
-                    MeetingPrimaryRecommendationKind.RecoverTranscript or
-                    MeetingPrimaryRecommendationKind.ReviewMissingTranscript or
-                    MeetingPrimaryRecommendationKind.Blocked or
-                    MeetingPrimaryRecommendationKind.RepairSpeakerLabels)
+            .Where(candidate => MeetingAttentionDecisionPolicy.NeedsTranscriptionSetup(candidate.PrimaryRecommendation))
             .OrderByDescending(candidate => candidate.Source.ManifestState == SessionState.Failed)
             .ThenByDescending(candidate => candidate.PrimaryRecommendation.Severity)
             .ThenBy(candidate => candidate.Source.Stem, StringComparer.OrdinalIgnoreCase)
@@ -1552,38 +1572,36 @@ public partial class MainWindow : Window
     {
         if (!_isUiReady) return;
         var rowsByStem = _allMeetingRows.ToDictionary(row => row.Source.Stem, StringComparer.OrdinalIgnoreCase);
-        var ledgerByFingerprint = status.LedgerEntries.ToDictionary(entry => entry.Fingerprint, StringComparer.Ordinal);
-        bool NeedsMeetingDecision(MeetingListRow row)
-        {
-            if (row.Source.ManifestState != SessionState.Failed || row.PrimaryRecommendation.Kind is not
-                (MeetingPrimaryRecommendationKind.RecoverTranscript or MeetingPrimaryRecommendationKind.ReviewMissingTranscript or MeetingPrimaryRecommendationKind.Blocked))
-                return false;
-            var recovery = _meetingCleanupRecommendations.FirstOrDefault(recommendation =>
-                recommendation.Action == MeetingCleanupAction.RegenerateTranscript &&
-                string.Equals(recommendation.PrimaryStem, row.Source.Stem, StringComparison.OrdinalIgnoreCase));
-            if (recovery is null) return true;
-            if (status.AttentionItems.Any(item => item.Fingerprint == recovery.Fingerprint)) return false;
-            ledgerByFingerprint.TryGetValue(recovery.Fingerprint, out var entry);
-            var automatic = IsScheduledIncrementalRecommendation(recovery) &&
-                (entry is null || entry.State is CleanupWorkState.Pending or CleanupWorkState.Queued or CleanupWorkState.Processing ||
-                 entry.State == CleanupWorkState.Failed && MeetingCleanupWorkLedgerService.IsTransientFailure(entry.Detail) &&
-                 entry.AutomaticRetryCount < 3 && MeetingCleanupWorkLedgerService.IsRetryableSafeWork(entry));
-            return !automatic;
-        }
-        var items = _allMeetingRows
-            .Where(NeedsMeetingDecision)
-            .Select(row => MeetingAttentionRow.ForMeeting(row))
+        var setupRows = _allMeetingRows.Where(row => row.Source.ManifestState == SessionState.Failed &&
+            MeetingAttentionDecisionPolicy.NeedsTranscriptionSetup(row.PrimaryRecommendation)).ToArray();
+        var items = (setupRows.Length == 0 ? Array.Empty<MeetingAttentionRow>() : [MeetingAttentionRow.ForSetup(setupRows[0], setupRows.Length)])
             .Concat(status.AttentionItems.Select(item => MeetingAttentionRow.ForCleanup(item, rowsByStem)))
             .ToArray();
         _meetingAttentionRows = items;
         var checking = _lastSuccessfulMeetingsRefreshUtc is null || Volatile.Read(ref _meetingCleanupRefreshOperations) > 0;
         MeetingsToolsButton.Content = items.Length > 0 ? $"{items.Length} need attention" : checking ? "Checking activity" : "Activity and review";
         AutomationProperties.SetName(MeetingsToolsButton, $"Open meeting activity and review. {MeetingsToolsButton.Content}");
-        AcknowledgedAttentionDataGrid.ItemsSource = status.LedgerEntries
-            .Where(entry => entry.State == CleanupWorkState.AcknowledgedUnknown && entry.Action != MeetingCleanupAction.GenerateSummary)
-            .Select(entry => MeetingAttentionRow.ForCleanup(new CleanupAttentionItem(entry.Fingerprint, entry, null), rowsByStem))
+        _meetingHistoryRows = status.LedgerEntries
+            .Where(entry => entry.State is (CleanupWorkState.ManualReview or CleanupWorkState.Failed or CleanupWorkState.AcknowledgedUnknown) && entry.Action != MeetingCleanupAction.GenerateSummary)
+            .Select(entry => MeetingAttentionRow.ForHistory(entry, rowsByStem))
             .ToArray();
+        ApplyMeetingHistoryFilter();
         ApplyMeetingAttentionFilter();
+    }
+
+    private void MeetingHistorySearchTextBox_OnTextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_isUiReady) ApplyMeetingHistoryFilter();
+    }
+
+    private void ApplyMeetingHistoryFilter()
+    {
+        var query = MeetingHistorySearchTextBox.Text.Trim();
+        AcknowledgedAttentionDataGrid.ItemsSource = string.IsNullOrEmpty(query) ? _meetingHistoryRows :
+            _meetingHistoryRows.Where(item => item.Meeting.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                item.Reason.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                (item.Cleanup?.Fingerprint.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false) ||
+                (item.Cleanup?.Entry?.Detail?.Contains(query, StringComparison.OrdinalIgnoreCase) ?? false)).ToArray();
     }
 
     private void MeetingAttentionSearchTextBox_OnTextChanged(object sender, TextChangedEventArgs e)
@@ -1600,6 +1618,12 @@ public partial class MainWindow : Window
             item.Reason.Contains(query, StringComparison.OrdinalIgnoreCase) ||
             item.Evidence.Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
         MeetingAttentionDataGrid.ItemsSource = filtered;
+        var hasItems = _meetingAttentionRows.Length > 0;
+        MeetingAttentionSearchLabel.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
+        MeetingAttentionSearchTextBox.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
+        MeetingAttentionDataGrid.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
+        MeetingAttentionActionsPanel.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
+        MeetingAttentionActionStatusTextBlock.Visibility = hasItems ? Visibility.Visible : Visibility.Collapsed;
         MeetingAttentionDataGrid.SelectedItem = filtered.FirstOrDefault(item => item.Key == selectedKey);
         var checking = _lastSuccessfulMeetingsRefreshUtc is null || Volatile.Read(ref _meetingCleanupRefreshOperations) > 0;
         MeetingAttentionStatusTextBlock.Text = _hasMeetingsRefreshFailure
@@ -1621,12 +1645,16 @@ public partial class MainWindow : Window
     {
         var selected = MeetingAttentionDataGrid.SelectedItem as MeetingAttentionRow;
         OpenMeetingAttentionButton.IsEnabled = selected?.CanOpen == true && !IsMeetingActionInProgress();
+        OpenMeetingAttentionButton.Content = selected?.MeetingRow is { } row &&
+            MeetingAttentionDecisionPolicy.NeedsTranscriptionSetup(row.PrimaryRecommendation) ? "Set up transcription" : "Open item";
         AcknowledgeMeetingAttentionButton.IsEnabled = selected?.CanAcknowledge == true && !IsMeetingActionInProgress();
         MeetingAttentionActionStatusTextBlock.Text = selected is null
             ? "Select an item to see its available actions."
             : selected.CanAcknowledge
                 ? "This record is not linked to a current suggestion. Acknowledging keeps its outcome as unknown in history.\n" + DescribeAttentionEvidence(selected)
-                : "Open this item to review the meeting or suggested change.\n" + DescribeAttentionEvidence(selected);
+                : selected.MeetingRow is { } meeting && MeetingAttentionDecisionPolicy.NeedsTranscriptionSetup(meeting.PrimaryRecommendation)
+                    ? "Install a local transcription model so these meetings can be processed."
+                    : "Open this item to review the meeting or suggested change.\n" + DescribeAttentionEvidence(selected);
     }
 
     private void AcknowledgedAttentionDataGrid_OnSelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -1651,6 +1679,12 @@ public partial class MainWindow : Window
     private void OpenMeetingAttentionButton_OnClick(object sender, RoutedEventArgs e)
     {
         if (MeetingAttentionDataGrid.SelectedItem is not MeetingAttentionRow selected) return;
+        if (selected.MeetingRow is { } setupMeeting && MeetingAttentionDecisionPolicy.NeedsTranscriptionSetup(setupMeeting.PrimaryRecommendation))
+        {
+            CloseMeetingsTools();
+            OpenSettingsSurface(SettingsWindowSection.Setup);
+            return;
+        }
         if (selected.Cleanup?.Fingerprint == MeetingCleanupWorkLedgerService.UnreadableLedgerFingerprint)
         {
             OpenPath(Path.Combine(AppDataPaths.GetManagedAppRootForCurrentContext(), "cache"));
@@ -3317,6 +3351,7 @@ public partial class MainWindow : Window
             if (!_recordingCoordinator.IsRecording &&
                 _processingQueue.GetStatusSnapshot().RunState == ProcessingQueueRunState.Idle)
             {
+                _ = RunBackgroundRecoverySequenceAsync();
                 try
                 {
                     await Task.Run(() => _processingQueue.ReconcileObsoleteSummarySessionsAsync(_lifetimeCts.Token), _lifetimeCts.Token);
@@ -3445,6 +3480,9 @@ public partial class MainWindow : Window
 
     private string? GetAutomaticCleanupSchedulerBlockerReason()
     {
+        if (_cloudRecoveryInProgress) return "Automatic cleanup is preparing a locally available recovery copy.";
+        if (_partialRecoveryResumeInProgress) return "Automatic cleanup is checking an incomplete recovery.";
+        if (_transcriptOnlyRecoveryInProgress) return "Automatic cleanup is checking earlier transcripts.";
         if (_automaticRecoveryPending || _isReconcilingAutomaticRecovery)
             return "Automatic cleanup is waiting for recovery checks.";
         if (!_liveConfig.Current.SmartCleanupEnabled)
@@ -3479,6 +3517,81 @@ public partial class MainWindow : Window
         }
 
         return null;
+    }
+
+    private async Task TryRunCloudRecoveryCycleAsync()
+    {
+        if (_cloudRecoveryInProgress || IsAutomaticCleanupSchedulerBlocked() || _recordingCoordinator.IsRecording ||
+            _processingQueue.GetStatusSnapshot().RunState != ProcessingQueueRunState.Idle || !CloudRecoveryEnvironment.IsConfirmedUnmetered()) return;
+        _cloudRecoveryInProgress = true;
+        var staged = false;
+        using var preparation = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        _automaticPreparationCts = preparation;
+        try
+        {
+            var config = _liveConfig.Current;
+            var records = await Task.Run(() => _meetingOutputCatalogService.ListMeetings(
+                config.AudioOutputDir, config.TranscriptOutputDir, config.WorkDir, preparation.Token), preparation.Token);
+            if (_recordingCoordinator.IsRecording || _processingQueue.GetStatusSnapshot().RunState != ProcessingQueueRunState.Idle) return;
+            staged = await Task.Run(() => new CloudRecoveryCycle(_manifestStore, new CloudRecoveryCopyCache())
+                .RunAsync(records, config.WorkDir, preparation.Token, MeetingCleanupExecutionService.GetArchiveRoot(config.AudioOutputDir),
+                    config.AudioOutputDir, config.TranscriptOutputDir), preparation.Token);
+            if (!staged) return;
+            _meetingCatalogPreloader.Invalidate();
+            _automaticRecoveryPending = true;
+            _lastMeetingCleanupSchedulerRefreshUtc = null;
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception exception)
+        { _logger.Log($"Cloud recovery will be checked later: {exception.GetType().Name}."); }
+        finally
+        {
+            if (ReferenceEquals(_automaticPreparationCts, preparation)) _automaticPreparationCts = null;
+            _cloudRecoveryInProgress = false;
+        }
+        if (staged) RequestMeetingRefreshForCurrentContext(MeetingRefreshMode.Full, "cloud recovery copy ready");
+    }
+
+    private async Task RunBackgroundRecoverySequenceAsync()
+    {
+        if (_backgroundRecoverySequenceInProgress) return;
+        _backgroundRecoverySequenceInProgress = true;
+        try
+        {
+            await TryRunTranscriptOnlyRecoveryAsync();
+            await TryResumeStagedPartialRecoveryAsync();
+            await TryRunCloudRecoveryCycleAsync();
+        }
+        finally { _backgroundRecoverySequenceInProgress = false; }
+    }
+
+    private async Task TryRunTranscriptOnlyRecoveryAsync()
+    {
+        if (_transcriptOnlyRecoveryInProgress || IsAutomaticCleanupSchedulerBlocked() || _recordingCoordinator.IsRecording ||
+            _processingQueue.GetStatusSnapshot().RunState != ProcessingQueueRunState.Idle) return;
+        _transcriptOnlyRecoveryInProgress = true;
+        var recovered = false;
+        using var preparation = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        _automaticPreparationCts = preparation;
+        try
+        {
+            var config = _liveConfig.Current;
+            var records = await Task.Run(() => _meetingOutputCatalogService.ListMeetings(
+                config.AudioOutputDir, config.TranscriptOutputDir, config.WorkDir, preparation.Token), preparation.Token);
+            if (_recordingCoordinator.IsRecording || _processingQueue.GetStatusSnapshot().RunState != ProcessingQueueRunState.Idle) return;
+            recovered = await Task.Run(() => new TranscriptOnlyRecoveryCycle(_manifestStore, _pathBuilder)
+                .RunAsync(records, config.WorkDir, config.TranscriptOutputDir, preparation.Token), preparation.Token);
+            if (recovered) { _meetingCatalogPreloader.Invalidate(); _lastMeetingCleanupSchedulerRefreshUtc = null; }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception exception)
+        { _logger.Log($"Earlier transcript recovery will be checked later: {exception.GetType().Name}."); }
+        finally
+        {
+            if (ReferenceEquals(_automaticPreparationCts, preparation)) _automaticPreparationCts = null;
+            _transcriptOnlyRecoveryInProgress = false;
+        }
+        if (recovered) RequestMeetingRefreshForCurrentContext(MeetingRefreshMode.Full, "earlier transcript recovered");
     }
 
     private int GetMaximumOutstandingCleanupWorkCount()
@@ -3581,6 +3694,64 @@ public partial class MainWindow : Window
         }
 
         _ = ShutdownAsync();
+    }
+
+    private async Task TryResumeStagedPartialRecoveryAsync()
+    {
+        if (_partialRecoveryResumeInProgress || IsAutomaticCleanupSchedulerBlocked() || _recordingCoordinator.IsRecording ||
+            _processingQueue.GetStatusSnapshot().RunState != ProcessingQueueRunState.Idle) return;
+        _partialRecoveryResumeInProgress = true;
+        using var preparation = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        _automaticPreparationCts = preparation;
+        try
+        {
+            var config = _liveConfig.Current;
+            var entries = _meetingCleanupWorkLedgerService.GetEntries().Where(entry =>
+                entry.Action == MeetingCleanupAction.RegenerateTranscript && entry.RecoveryVerified &&
+                entry.State is (CleanupWorkState.Failed or CleanupWorkState.ManualReview or CleanupWorkState.Pending) &&
+                !string.IsNullOrWhiteSpace(entry.ManifestPath)).ToArray();
+            foreach (var entry in entries)
+            {
+                preparation.Token.ThrowIfCancellationRequested();
+                var path = entry.ManifestPath!;
+                if (!MeetingRecoverySourceInspector.InputsWithinRoots([path], [config.WorkDir]) ||
+                    _processingQueue.ContainsManifestWork(path)) continue;
+                var manifest = await _manifestStore.LoadAsync(path, preparation.Token);
+                var title = string.IsNullOrWhiteSpace(manifest.DetectedTitle) ? manifest.SessionId : manifest.DetectedTitle;
+                var stem = _pathBuilder.BuildFileStem(manifest.Platform, manifest.StartedAtUtc, title);
+                if (!await PartialAudioRecoveryProcessor.CanResumeAsync(manifest, path, stem, config, preparation.Token) ||
+                    _recordingCoordinator.IsRecording || _processingQueue.GetStatusSnapshot().RunState != ProcessingQueueRunState.Idle ||
+                    !_meetingCleanupWorkLedgerService.TryReserveStagedPartialRecovery(entry.Fingerprint, entry.UpdatedAtUtc, DateTimeOffset.UtcNow)) continue;
+                var queued = manifest with { State = SessionState.Queued, ErrorSummary = null,
+                    TranscriptionStatus = new ProcessingStageStatus("transcription", StageExecutionState.Queued, DateTimeOffset.UtcNow,
+                        "Continuing a staged incomplete recovery.") };
+                try
+                {
+                    await MeetingReprocessingTransaction.QueueAsync(manifest, queued,
+                        (item, token) => _manifestStore.SaveAsync(item, path, token),
+                        token => _manifestStore.LoadAsync(path, token),
+                        token => _processingQueue.EnqueueAsync(path, ProcessingWorkPriority.Cleanup, token),
+                        () => _processingQueue.ContainsManifestWork(path),
+                        () => _meetingCleanupWorkLedgerService.Record(entry.Fingerprint, CleanupWorkState.Queued, path), preparation.Token);
+                    RequestMeetingRefreshForCurrentContext(MeetingRefreshMode.Full, "staged recovery resumed");
+                }
+                catch
+                {
+                    _meetingCleanupWorkLedgerService.Record(entry.Fingerprint, CleanupWorkState.Failed, path,
+                        "Temporary timeout or file access failure.");
+                    throw;
+                }
+                return;
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception exception)
+        { _logger.Log($"Staged incomplete recovery will be checked later: {exception.GetType().Name}."); }
+        finally
+        {
+            if (ReferenceEquals(_automaticPreparationCts, preparation)) _automaticPreparationCts = null;
+            _partialRecoveryResumeInProgress = false;
+        }
     }
 
     internal bool TryPrepareForInstallerShutdown()
@@ -4638,6 +4809,8 @@ public partial class MainWindow : Window
         ProcessingWorkPriority processingPriority = ProcessingWorkPriority.Normal,
         string? cleanupFingerprint = null)
     {
+        if (meeting.IsPartialRecovery)
+            throw new InvalidOperationException("This incomplete transcript uses separate audio portions and cannot be reprocessed as one recording.");
         var manifestPath = meeting.ManifestPath;
         if (string.IsNullOrWhiteSpace(manifestPath))
         {
@@ -4678,6 +4851,9 @@ public partial class MainWindow : Window
                 ProcessingOverrides = (queuedManifest.ProcessingOverrides ?? new MeetingProcessingOverrides(null, null)) with
                 {
                     ProtectExistingPublishedArtifacts = true,
+                    ReusePriorTranscriptForRecovery = manifest.State == SessionState.Failed &&
+                        manifest.TranscriptionStatus.State == StageExecutionState.Succeeded,
+                    RecoverPartialAudio = meeting.RecoverySource == MeetingRecommendationAvailability.Partial,
                 },
             };
 
@@ -7222,14 +7398,15 @@ public partial class MainWindow : Window
                     BuildMeetingRecommendationInput(
                         record,
                         recordRecommendations,
-                        localTranscriptionSetup,
+                        record.HasUsablePriorTranscript ? MeetingRecommendationAvailability.Available : localTranscriptionSetup,
                         snapshotIsStale),
                     evaluatedAtUtc);
                 var libraryStatus = MeetingLibraryStatusResolver.Resolve(record,
                     cleanupByStem[record.Stem].Concat(string.IsNullOrWhiteSpace(record.ManifestPath)
                         ? Array.Empty<CleanupWorkLedgerEntry>()
                         : cleanupByManifest[record.ManifestPath]).DistinctBy(entry => entry.Fingerprint).ToArray(),
-                    _liveConfig.Current.SmartCleanupEnabled);
+                    _liveConfig.Current.SmartCleanupEnabled,
+                    MeetingAttentionDecisionPolicy.NeedsTranscriptionSetup(primaryRecommendation));
                 var row = new MeetingListRow(record, recordRecommendations, primaryRecommendation, libraryStatus);
                 if (string.Equals(
                         _latestProcessingQueueStatusSnapshot.RushRequest?.ManifestPath,
@@ -7841,7 +8018,7 @@ public partial class MainWindow : Window
             row.Source.Stem,
             row.Source.StartedAtUtc,
             workState,
-            HasActionableRecommendation: false,
+            HasActionableRecommendation: MeetingAttentionDecisionPolicy.NeedsTranscriptionSetup(row.PrimaryRecommendation),
             IsArchived: false,
             SearchText: searchText);
     }
@@ -8069,6 +8246,7 @@ public partial class MainWindow : Window
             _meetingDetailWindow.OpenTranscriptRequested += (_, _) => OpenMeetingDetailTranscript();
             _meetingDetailWindow.OpenAudioRequested += (_, _) => OpenMeetingDetailAudio();
             _meetingDetailWindow.OpenFolderRequested += (_, _) => OpenMeetingDetailFolder();
+            _meetingDetailWindow.OpenRecoveredPortionsRequested += (_, _) => OpenMeetingDetailRecoveredPortions();
             _meetingDetailWindow.RenameRequested += async (_, args) => await RenameOpenMeetingDetailAsync(args.Text);
             _meetingDetailWindow.SuggestTitleRequested += async (_, _) => await SuggestOpenMeetingDetailTitleAsync();
             _meetingDetailWindow.ApplyProjectRequested += async (_, args) => await UpdateOpenMeetingDetailProjectAsync(args.Text, clearProject: false);
@@ -8356,6 +8534,36 @@ public partial class MainWindow : Window
                 row.CanOpenTranscriptArtifact,
                 ResolveMeetingActionCatalogState([row], row, IsMeetingActionInProgress())));
 
+            var recoveredPortionsPath = Path.Combine(_liveConfig.Current.AudioOutputDir, row.Source.Stem + " recovered portions");
+            detailWindow.SetRecoveredPortionsAvailable(row.Source.IsPartialRecovery && Directory.Exists(recoveredPortionsPath));
+            if (row.Source.IsPartialRecovery)
+                detailTaskCenter = detailTaskCenter with { Headline = "Incomplete transcript",
+                    PrimaryReason = "Some recording portions are unavailable. Times marked with + are relative to the recovered portion." };
+            else if (row.Source.RecoveredTranscriptWithoutAudio)
+                detailTaskCenter = detailTaskCenter with { Headline = "Recovered transcript",
+                    PrimaryReason = row.Source.TranscriptRecoveryNote ?? "The recording is unavailable and this transcript's source could not be verified." };
+            if (!string.IsNullOrWhiteSpace(row.Source.ManifestPath) && File.Exists(row.Source.ManifestPath))
+            {
+                try
+                {
+                    var detailManifest = await _manifestStore.LoadAsync(row.Source.ManifestPath, _lifetimeCts.Token);
+                    if (!string.IsNullOrWhiteSpace(detailManifest.TranscriptRecoveryNote))
+                    {
+                        var recoveryReason = detailManifest.TranscriptRecoveryNote;
+                        if (detailManifest.PartialAudioRecovery is { } partial)
+                        {
+                            var gaps = partial.Gaps.Select(gap => gap.Start is { } start && gap.End is { } end
+                                ? $"{gap.Track}: {start:hh\\:mm\\:ss}–{end:hh\\:mm\\:ss}"
+                                : $"{gap.Track}: time unknown");
+                            recoveryReason += " Missing portions: " + string.Join("; ", gaps) + ".";
+                        }
+                        detailTaskCenter = detailTaskCenter with { Headline = detailManifest.PartialAudioRecovery is null ? "Recovered transcript" : "Incomplete transcript", PrimaryReason = recoveryReason };
+                    }
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
+                { _logger.Log($"Meeting recovery note is unavailable: {exception.GetType().Name}."); }
+            }
+
             if (detailWindow.GetRefreshDisposition(detailTaskCenter) ==
                 MeetingDetailRefreshDisposition.KeepDraftsAndOfferReload)
             {
@@ -8495,6 +8703,13 @@ public partial class MainWindow : Window
         {
             OpenContainingFolder(GetPreferredMeetingFolderPath(row));
         }
+    }
+
+    private void OpenMeetingDetailRecoveredPortions()
+    {
+        if (GetOpenMeetingDetailRow() is not { } row || Path.GetFileName(row.Source.Stem) != row.Source.Stem) return;
+        var path = Path.Combine(_liveConfig.Current.AudioOutputDir, row.Source.Stem + " recovered portions");
+        if (Directory.Exists(path)) OpenPath(path);
     }
 
     private async Task RenameOpenMeetingDetailAsync(string newTitle)
@@ -14290,20 +14505,24 @@ public partial class MainWindow : Window
                 : schedulerStatus.ProcessingCount > 0
                         ? $"Cleanup runs up to {GetMaximumOutstandingCleanupWorkCount()} item(s) at a time; waiting work starts automatically when capacity opens."
                         : schedulerStatus.RetryableFailedCount > 0
-                            ? "Failed safe work can be retried after its readiness check."
+                            ? "Temporary failures will be checked again automatically."
                             : schedulerStatus.ReviewRequiredCount > 0
                                 ? "Some cleanup work needs review. Backup status is shown for each item."
                                 : "Ready work will refill as capacity opens.";
         LogCleanupSchedulerStatus(schedulerStatus, schedulerDetail);
-        MeetingCleanupHeadlineTextBlock.Text = _recordingCoordinator.IsRecording || !string.IsNullOrWhiteSpace(schedulerBlocker)
+        MeetingCleanupHeadlineTextBlock.Text = _cloudRecoveryInProgress
+            ? "Cleanup working"
+            : _recordingCoordinator.IsRecording || !string.IsNullOrWhiteSpace(schedulerBlocker)
             ? "Cleanup paused"
             : schedulerStatus.ProcessingCount + schedulerStatus.QueuedCount > 0
                 ? "Cleanup working"
-                : schedulerStatus.RetryableFailedCount > 0 || schedulerStatus.ReviewRequiredCount > 0
+                : schedulerStatus.ReviewRequiredCount > 0
                     ? "Cleanup needs attention"
                     : "Cleanup ready";
         MeetingCleanupQueueTextBlock.Text = $"{schedulerStatus.ProcessingCount} running · {schedulerStatus.QueuedCount} queued · {schedulerStatus.EligibleNowCount} ready";
-        MeetingCleanupSecondaryTextBlock.Text = $"{schedulerStatus.ReviewRequiredCount} cleanup items need review";
+        MeetingCleanupSecondaryTextBlock.Text = schedulerStatus.ReviewRequiredCount > 0
+            ? $"{schedulerStatus.ReviewRequiredCount} cleanup items need a decision"
+            : "Earlier results are available in history.";
         MeetingCleanupAttentionTextBlock.Text = schedulerDetail;
         MeetingCleanupLibraryTextBlock.Text = string.Empty;
         MeetingCleanupReviewBannerTextBlock.Text = string.Empty;
@@ -14523,6 +14742,7 @@ public partial class MainWindow : Window
             IReadOnlyList<string> paths;
             MeetingSessionManifest? transcriptManifest = null;
             string? verifiedModelPath = null;
+            var usePriorTranscript = false;
             if (recommendation.Action == MeetingCleanupAction.RegenerateTranscript)
             {
                 var meeting = meetings.Single();
@@ -14531,8 +14751,9 @@ public partial class MainWindow : Window
                 paths = AutomaticTranscriptRecoveryGuard.GetProtectedInputs(meeting, transcriptManifest,
                     _liveConfig.Current.AudioOutputDir, _liveConfig.Current.TranscriptOutputDir, _liveConfig.Current.WorkDir);
                 verifiedModelPath = _liveConfig.Current.TranscriptionModelPath;
-                if (_liveConfig.Current.TranscriptionProviderPreference != TranscriptionProviderPreference.WhisperNet ||
-                    !await _recoveryModelProbe.IsReadyAsync(verifiedModelPath, preparationToken))
+                usePriorTranscript = await AutomaticTranscriptRecoveryGuard.HasUsablePriorTranscriptAsync(meeting, transcriptManifest, preparationToken);
+                if (!usePriorTranscript && (_liveConfig.Current.TranscriptionProviderPreference != TranscriptionProviderPreference.WhisperNet ||
+                    !await _recoveryModelProbe.IsReadyAsync(verifiedModelPath, preparationToken)))
                 {
                     if (!CanExecuteAutomaticCleanupRecommendation(recommendation, automationSnapshot, preparationToken))
                         throw new AutomationDispatchSkippedException("The recording or recovery policy changed during the model check.");
@@ -14548,11 +14769,18 @@ public partial class MainWindow : Window
                 paths = publishedPaths.Select(path => path!).ToArray();
             }
             var archiveRoot = MeetingCleanupExecutionService.GetArchiveRoot(_liveConfig.Current.AudioOutputDir);
+            AutomaticMergeContext? mergeContext = null;
+            if (recommendation.Action == MeetingCleanupAction.Merge)
+            {
+                var first = meetings.OrderBy(meeting => meeting.StartedAtUtc).ThenBy(meeting => meeting.Stem, StringComparer.OrdinalIgnoreCase).First();
+                var expectedStem = _pathBuilder.BuildFileStem(first.Platform, first.StartedAtUtc, recommendation.SuggestedTitle ?? meetings[0].Title);
+                mergeContext = new AutomaticMergeContext(Path.GetFullPath(archiveDirectory), expectedStem);
+            }
             recovery = await _automaticMeetingRecoveryService.PrepareAsync(
-                archiveRoot, recommendation.Fingerprint, recommendation.Action.ToString(), stems, paths, preparationToken);
+                archiveRoot, recommendation.Fingerprint, recommendation.Action.ToString(), stems, paths, preparationToken, mergeContext);
             if (!CanExecuteAutomaticCleanupRecommendation(recommendation, automationSnapshot, preparationToken) ||
                 !await _automaticMeetingRecoveryService.CanRestoreAsync(recovery,
-                    [_liveConfig.Current.AudioOutputDir, _liveConfig.Current.TranscriptOutputDir, _liveConfig.Current.WorkDir], preparationToken) ||
+                    [_liveConfig.Current.AudioOutputDir, _liveConfig.Current.TranscriptOutputDir, _liveConfig.Current.WorkDir, CloudRecoveryCopyCache.GetDefaultRoot()], preparationToken) ||
                 !await _automaticMeetingRecoveryService.AreOriginalsUnchangedAsync(recovery, preparationToken))
             {
                 await _automaticMeetingRecoveryService.SetStateAsync(recovery, "Restored", CancellationToken.None);
@@ -14565,9 +14793,11 @@ public partial class MainWindow : Window
                     await _manifestStore.LoadAsync(meetings[0].ManifestPath!, preparationToken);
                 _ = AutomaticTranscriptRecoveryGuard.GetProtectedInputs(meetings[0], transcriptManifest,
                     _liveConfig.Current.AudioOutputDir, _liveConfig.Current.TranscriptOutputDir, _liveConfig.Current.WorkDir);
-                if (_liveConfig.Current.TranscriptionProviderPreference != TranscriptionProviderPreference.WhisperNet ||
+                if ((usePriorTranscript
+                        ? !await AutomaticTranscriptRecoveryGuard.HasUsablePriorTranscriptAsync(meetings[0], transcriptManifest, preparationToken)
+                        : _liveConfig.Current.TranscriptionProviderPreference != TranscriptionProviderPreference.WhisperNet ||
                     !string.Equals(verifiedModelPath, _liveConfig.Current.TranscriptionModelPath, StringComparison.OrdinalIgnoreCase) ||
-                    !await _recoveryModelProbe.IsReadyAsync(verifiedModelPath!, preparationToken) ||
+                    !await _recoveryModelProbe.IsReadyAsync(verifiedModelPath!, preparationToken)) ||
                     !CanExecuteAutomaticCleanupRecommendation(recommendation, automationSnapshot, preparationToken))
                     throw new AutomationDispatchSkippedException("The transcription model or recovery policy changed before dispatch.");
             }
@@ -14697,7 +14927,7 @@ public partial class MainWindow : Window
         if (!await _automaticMeetingRecoveryService.AreCopiesVerifiedAsync(recovery, copies, cancellationToken)) return false;
         if (recommendation.Action != MeetingCleanupAction.Merge) return true;
         var first = meetings.OrderBy(meeting => meeting.StartedAtUtc).ThenBy(meeting => meeting.Stem, StringComparer.OrdinalIgnoreCase).First();
-        var stem = _pathBuilder.BuildFileStem(first.Platform, first.StartedAtUtc, recommendation.SuggestedTitle ?? first.Title);
+        var stem = _pathBuilder.BuildFileStem(first.Platform, first.StartedAtUtc, recommendation.SuggestedTitle ?? meetings[0].Title);
         var audio = Path.Combine(_liveConfig.Current.AudioOutputDir, stem + Path.GetExtension(first.AudioPath!));
         var transcript = Path.Combine(_liveConfig.Current.TranscriptOutputDir, stem + ".md");
         if (!File.Exists(audio) || !File.Exists(transcript) ||
@@ -16990,7 +17220,7 @@ public partial class MainWindow : Window
         try
         {
             var result = await _automaticMeetingRecoveryService.RestoreAsync(snapshot,
-                [_liveConfig.Current.AudioOutputDir, _liveConfig.Current.TranscriptOutputDir, _liveConfig.Current.WorkDir], _lifetimeCts.Token);
+                [_liveConfig.Current.AudioOutputDir, _liveConfig.Current.TranscriptOutputDir, _liveConfig.Current.WorkDir, CloudRecoveryCopyCache.GetDefaultRoot()], _lifetimeCts.Token);
             if (result.ConflictCopies.Count > 0)
             {
                 await _automaticMeetingRecoveryService.SetStateAsync(snapshot, "Review", _lifetimeCts.Token);
@@ -18325,7 +18555,7 @@ public partial class MainWindow : Window
             DurationSortValue = source.Duration ?? TimeSpan.Zero;
             Duration = FormatDuration(source.Duration);
             Platform = source.Platform.ToString();
-            Status = libraryStatus.Label;
+            Status = source.IsPartialRecovery ? "Incomplete" : libraryStatus.Label;
             LibraryWorkState = libraryStatus.WorkState;
             WeekGroupSortValue = MainWindowInteractionLogic.GetMeetingWorkspaceWeekGroupStart(source.StartedAtUtc);
             WeekGroupBaseLabel = MainWindowInteractionLogic.BuildMeetingWorkspaceGroupLabel(
@@ -18388,9 +18618,9 @@ public partial class MainWindow : Window
                     : $"{primaryRecommendation.Reason} {primaryRecommendation.BlockReason}";
             CanApplyRecommendedAction = primaryRecommendation.HasPrimaryAction;
             RecommendedActionVisibility = CanApplyRecommendedAction ? Visibility.Visible : Visibility.Collapsed;
-            CanRegenerateTranscript = source.ManifestState == SessionState.Failed
+            CanRegenerateTranscript = !source.IsPartialRecovery && (source.ManifestState == SessionState.Failed
                 ? source.RecoverySource == MeetingRecommendationAvailability.Available
-                : !string.IsNullOrWhiteSpace(source.ManifestPath) || !string.IsNullOrWhiteSpace(source.AudioPath);
+                : !string.IsNullOrWhiteSpace(source.ManifestPath) || !string.IsNullOrWhiteSpace(source.AudioPath));
             RegenerationStatusText =
                 !string.IsNullOrWhiteSpace(source.ManifestPath)
                     ? "Transcript re-generation is available for this session."
@@ -18559,9 +18789,17 @@ public partial class MainWindow : Window
         public bool CanAcknowledge => Cleanup is { IsUnlinked: true, Entry.State: CleanupWorkState.ManualReview or CleanupWorkState.Failed } &&
             Cleanup.Fingerprint != MeetingCleanupWorkLedgerService.UnreadableLedgerFingerprint;
 
-        public static MeetingAttentionRow ForMeeting(MeetingListRow row) => new(
-            "meeting:" + row.Source.Stem, row.Title, row.PrimaryRecommendation.Reason,
-            "Check source and recovery status", row, null);
+        public static MeetingAttentionRow ForSetup(MeetingListRow row, int count) => new(
+            "transcription-setup", "Transcription setup",
+            $"Set up a local transcription model for {count} meeting{(count == 1 ? "" : "s")}.",
+            "A local model is needed", row, null);
+
+        public static MeetingAttentionRow ForHistory(CleanupWorkLedgerEntry entry, IReadOnlyDictionary<string, MeetingListRow> rowsByStem)
+        {
+            var row = ForCleanup(new CleanupAttentionItem(entry.Fingerprint, entry, null), rowsByStem);
+            return row with { Reason = entry.State == CleanupWorkState.AcknowledgedUnknown
+                ? "Reviewed; outcome unknown" : entry.Detail ?? "Earlier work did not finish" };
+        }
 
         public static MeetingAttentionRow ForCleanup(CleanupAttentionItem item, IReadOnlyDictionary<string, MeetingListRow> rowsByStem)
         {

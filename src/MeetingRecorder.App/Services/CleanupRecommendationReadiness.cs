@@ -26,11 +26,11 @@ internal static class CleanupRecommendationReadiness
             if (missingTranscript.RecoveryInputsWithinConfiguredFolders == false)
                 return recommendation with { CanApplyAutomatically = false,
                     Description = "Source audio is outside the configured meeting folders. Review the source before retrying." };
-            var safe = missingTranscript.RecoverySource == MeetingRecommendationAvailability.Available &&
+            var safe = missingTranscript.RecoverySource is (MeetingRecommendationAvailability.Available or MeetingRecommendationAvailability.Partial) &&
                 missingTranscript.RecoveryInputsWithinConfiguredFolders == true &&
                 (string.IsNullOrWhiteSpace(missingTranscript.ManifestPath) ||
                  missingTranscript.ManifestState == MeetingRecorder.Core.Domain.SessionState.Failed &&
-                 missingTranscript.TranscriptionStage == MeetingRecorder.Core.Domain.StageExecutionState.Failed) &&
+                 missingTranscript.TranscriptionStage is MeetingRecorder.Core.Domain.StageExecutionState.Failed or MeetingRecorder.Core.Domain.StageExecutionState.Succeeded) &&
                 string.IsNullOrWhiteSpace(missingTranscript.MarkdownPath) && string.IsNullOrWhiteSpace(missingTranscript.JsonPath) &&
                 string.IsNullOrWhiteSpace(missingTranscript.ReadyMarkerPath);
             return safe ? recommendation : recommendation with

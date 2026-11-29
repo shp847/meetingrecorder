@@ -1690,7 +1690,7 @@ public sealed class MeetingOutputCatalogService
         var jsonMetadata = TryReadJsonMetadata(record.JsonPath);
         var manifestState = ResolveManifestState(record, manifestInfo);
         var recoverySource = ResolveRecoverySource(record, manifestInfo);
-        var recoveryInputsWithinRoots = recoverySource == MeetingRecommendationAvailability.Available
+        var recoveryInputsWithinRoots = recoverySource is MeetingRecommendationAvailability.Available or MeetingRecommendationAvailability.Partial
             ? RecoveryInputsWithinRoots(record, manifestInfo, audioOutputDir, transcriptOutputDir, workDir) : (bool?)null;
         var hasSpeakerLabels = manifestInfo?.ProcessingMetadata?.HasSpeakerLabels ?? jsonMetadata?.HasSpeakerLabels ?? false;
         var hasSuspiciousSpeakerLabels = hasSpeakerLabels && (jsonMetadata?.HasSuspiciousSpeakerLabels ?? false);
@@ -1724,8 +1724,12 @@ public sealed class MeetingOutputCatalogService
                 manifestInfo?.Origin,
                 recoverySource,
                 manifestInfo?.TranscriptionStage,
-                ResolvePublishedTranscript(record, manifestInfo),
-                recoveryInputsWithinRoots);
+                jsonMetadata?.TranscriptWithoutAudio == true ? MeetingRecommendationAvailability.Available : ResolvePublishedTranscript(record, manifestInfo),
+                recoveryInputsWithinRoots,
+                manifestInfo?.IsPartialRecovery == true || jsonMetadata?.IsPartialRecovery == true,
+                manifestInfo?.HasUsablePriorTranscript == true,
+                jsonMetadata?.TranscriptWithoutAudio == true,
+                jsonMetadata?.TranscriptRecoveryNote);
         }
 
         var fallbackTimestamp = record.AudioPath is not null
@@ -1755,15 +1759,19 @@ public sealed class MeetingOutputCatalogService
             manifestInfo?.Origin,
             recoverySource,
             manifestInfo?.TranscriptionStage,
-            ResolvePublishedTranscript(record, manifestInfo),
-            recoveryInputsWithinRoots);
+            jsonMetadata?.TranscriptWithoutAudio == true ? MeetingRecommendationAvailability.Available : ResolvePublishedTranscript(record, manifestInfo),
+            recoveryInputsWithinRoots,
+            manifestInfo?.IsPartialRecovery == true || jsonMetadata?.IsPartialRecovery == true,
+            manifestInfo?.HasUsablePriorTranscript == true,
+            jsonMetadata?.TranscriptWithoutAudio == true,
+            jsonMetadata?.TranscriptRecoveryNote);
     }
 
     private static bool RecoveryInputsWithinRoots(MeetingOutputMutableRecord record, ManifestInfo? manifestInfo,
         string audioOutputDir, string transcriptOutputDir, string? workDir)
     {
         var paths = (manifestInfo?.ProcessorSourcePaths ?? [record.AudioPath]).Concat([record.AudioPath, manifestInfo?.ManifestPath]);
-        return MeetingRecoverySourceInspector.InputsWithinRoots(paths, [audioOutputDir, transcriptOutputDir, workDir]);
+        return MeetingRecoverySourceInspector.InputsWithinRoots(paths, [audioOutputDir, transcriptOutputDir, workDir, CloudRecoveryCopyCache.GetDefaultRoot()]);
     }
 
     private static MeetingRecommendationAvailability ResolvePublishedTranscript(MeetingOutputMutableRecord record, ManifestInfo? manifestInfo) =>
@@ -1855,9 +1863,11 @@ public sealed class MeetingOutputCatalogService
                     MeetingOriginResolver.Resolve(manifest),
                     manifest.TranscriptionStatus.State,
                     manifest.State == SessionState.Failed
-                        ? MeetingRecoverySourceInspector.Inspect(null, manifest)
+                        ? MeetingRecoverySourceInspector.Inspect(null, manifest, Path.GetDirectoryName(manifestPath))
                         : MeetingRecommendationAvailability.Unknown,
-                    MeetingRecoverySourceInspector.GetProcessorSourcePaths(null, manifest));
+                    MeetingRecoverySourceInspector.GetProcessorSourcePaths(null, manifest),
+                    manifest.PartialAudioRecovery is not null,
+                    HasUsablePriorTranscript(manifest, manifestPath, stem, cancellationToken));
                 if (!infoByStem.TryGetValue(stem, out var existing) || ShouldReplaceManifestInfo(existing, candidate))
                 {
                     infoByStem[stem] = candidate;
@@ -1874,6 +1884,22 @@ public sealed class MeetingOutputCatalogService
         }
 
         return infoByStem;
+    }
+
+    private static bool HasUsablePriorTranscript(MeetingSessionManifest manifest, string manifestPath, string stem, CancellationToken cancellationToken)
+    {
+        if (manifest.State != SessionState.Failed || manifest.TranscriptionStatus.State != StageExecutionState.Succeeded ||
+            manifest.ImportedSourceAudio is not null || string.IsNullOrWhiteSpace(manifest.MergedAudioPath)) return false;
+        var root = Path.GetDirectoryName(manifestPath);
+        if (root is null) return false;
+        var audio = new CloudRecoveryCopyCache().ResolveInputs(manifest).MergedAudioPath;
+        if (audio is null || !MeetingRecoverySourceInspector.InputsWithinRoots([audio], [root, CloudRecoveryCopyCache.GetDefaultRoot()]) ||
+            MeetingRecoverySourceInspector.InspectPaths([audio]) != MeetingRecommendationAvailability.Available) return false;
+        var staged = PriorStagedTranscript.FindAsync(root, stem, manifest.SessionId, audio, cancellationToken).GetAwaiter().GetResult();
+        if (staged is not null) return true;
+        var snapshot = Path.Combine(root, "processing", "transcription.snapshot.json");
+        return SessionProcessor.TryLoadRecoverySnapshotAsync(snapshot, manifest.SessionId, audio, cancellationToken, root)
+            .GetAwaiter().GetResult() is not null;
     }
 
     private string ResolveManifestStem(MeetingSessionManifest manifest, string title)
@@ -1997,7 +2023,7 @@ public sealed class MeetingOutputCatalogService
 
     private static JsonTranscriptMetadata? TryReadJsonMetadata(string? jsonPath)
     {
-        if (string.IsNullOrWhiteSpace(jsonPath) || !File.Exists(jsonPath))
+        if (string.IsNullOrWhiteSpace(jsonPath) || !File.Exists(jsonPath) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(jsonPath))
         {
             return null;
         }
@@ -2022,7 +2048,10 @@ public sealed class MeetingOutputCatalogService
                 NormalizeKeyAttendees(TryReadJsonKeyAttendees(node)),
                 hasSpeakerLabels,
                 hasSuspiciousSpeakerLabels,
-                TryReadDetectedAudioSource(node));
+                TryReadDetectedAudioSource(node),
+                node["partialAudioRecovery"] is JsonObject,
+                TryGetJsonBoolean(node, "transcriptWithoutAudio") == true,
+                GetJsonString(node, "transcriptRecoveryNote"));
         }
         catch
         {
@@ -2320,7 +2349,7 @@ public sealed class MeetingOutputCatalogService
 
     private static IReadOnlyList<SpeakerLabelInfo> TryReadJsonSpeakerLabelDetails(string? jsonPath)
     {
-        if (string.IsNullOrWhiteSpace(jsonPath) || !File.Exists(jsonPath))
+        if (string.IsNullOrWhiteSpace(jsonPath) || !File.Exists(jsonPath) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(jsonPath))
         {
             return Array.Empty<SpeakerLabelInfo>();
         }
@@ -2460,7 +2489,7 @@ public sealed class MeetingOutputCatalogService
 
     private static IReadOnlyList<string> TryReadMarkdownSpeakerLabels(string? markdownPath)
     {
-        if (string.IsNullOrWhiteSpace(markdownPath) || !File.Exists(markdownPath))
+        if (string.IsNullOrWhiteSpace(markdownPath) || !File.Exists(markdownPath) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(markdownPath))
         {
             return Array.Empty<string>();
         }
@@ -2517,7 +2546,7 @@ public sealed class MeetingOutputCatalogService
 
     private static bool IsRepairGeneratedPublishedArtifact(string? markdownPath)
     {
-        if (string.IsNullOrWhiteSpace(markdownPath) || !File.Exists(markdownPath))
+        if (string.IsNullOrWhiteSpace(markdownPath) || !File.Exists(markdownPath) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(markdownPath))
         {
             return false;
         }
@@ -2565,7 +2594,7 @@ public sealed class MeetingOutputCatalogService
 
     private static string? TryReadJsonTitle(string? jsonPath)
     {
-        if (string.IsNullOrWhiteSpace(jsonPath) || !File.Exists(jsonPath))
+        if (string.IsNullOrWhiteSpace(jsonPath) || !File.Exists(jsonPath) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(jsonPath))
         {
             return null;
         }
@@ -2603,7 +2632,7 @@ public sealed class MeetingOutputCatalogService
 
     private static string? TryReadMarkdownTitle(string? markdownPath)
     {
-        if (string.IsNullOrWhiteSpace(markdownPath) || !File.Exists(markdownPath))
+        if (string.IsNullOrWhiteSpace(markdownPath) || !File.Exists(markdownPath) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(markdownPath))
         {
             return null;
         }
@@ -2623,7 +2652,7 @@ public sealed class MeetingOutputCatalogService
 
     private static string? TryReadMarkdownProject(string? markdownPath)
     {
-        if (string.IsNullOrWhiteSpace(markdownPath) || !File.Exists(markdownPath))
+        if (string.IsNullOrWhiteSpace(markdownPath) || !File.Exists(markdownPath) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(markdownPath))
         {
             return null;
         }
@@ -2650,7 +2679,7 @@ public sealed class MeetingOutputCatalogService
 
     private static IReadOnlyList<string> TryReadMarkdownKeyAttendees(string? markdownPath)
     {
-        if (string.IsNullOrWhiteSpace(markdownPath) || !File.Exists(markdownPath))
+        if (string.IsNullOrWhiteSpace(markdownPath) || !File.Exists(markdownPath) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(markdownPath))
         {
             return Array.Empty<string>();
         }
@@ -3678,7 +3707,9 @@ public sealed class MeetingOutputCatalogService
         MeetingOrigin Origin,
         StageExecutionState TranscriptionStage,
         MeetingRecommendationAvailability RecoverySource,
-        string?[] ProcessorSourcePaths);
+        string?[] ProcessorSourcePaths,
+        bool IsPartialRecovery,
+        bool HasUsablePriorTranscript);
 
     private sealed record JsonTranscriptMetadata(
         string? Title,
@@ -3688,7 +3719,10 @@ public sealed class MeetingOutputCatalogService
         IReadOnlyList<string> KeyAttendees,
         bool HasSpeakerLabels,
         bool HasSuspiciousSpeakerLabels,
-        DetectedAudioSource? DetectedAudioSource);
+        DetectedAudioSource? DetectedAudioSource,
+        bool IsPartialRecovery,
+        bool TranscriptWithoutAudio,
+        string? TranscriptRecoveryNote);
 
     private readonly record struct SpeakerLabelDistributionStats(int SegmentCount, int WordCount)
     {
@@ -3787,7 +3821,11 @@ public sealed record MeetingOutputRecord(
     MeetingRecommendationAvailability RecoverySource = MeetingRecommendationAvailability.Unknown,
     StageExecutionState? TranscriptionStage = null,
     MeetingRecommendationAvailability PublishedTranscript = MeetingRecommendationAvailability.Unknown,
-    bool? RecoveryInputsWithinConfiguredFolders = null);
+    bool? RecoveryInputsWithinConfiguredFolders = null,
+    bool IsPartialRecovery = false,
+    bool HasUsablePriorTranscript = false,
+    bool RecoveredTranscriptWithoutAudio = false,
+    string? TranscriptRecoveryNote = null);
 
 public sealed record MergedMeetingResult(
     string ManifestPath,

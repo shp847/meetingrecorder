@@ -38,6 +38,7 @@ public sealed class OngoingMeetingHealEligibilityResolver
     {
         ArgumentNullException.ThrowIfNull(candidate);
         if (candidate.HasActiveLease ||
+            candidate.Predecessor.PartialAudioRecovery is not null || candidate.Successor.PartialAudioRecovery is not null ||
             candidate.Predecessor.State is SessionState.Recording or SessionState.Processing or SessionState.Finalizing ||
             candidate.Successor.State is SessionState.Recording or SessionState.Processing or SessionState.Finalizing)
         {

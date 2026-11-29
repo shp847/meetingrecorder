@@ -10,14 +10,11 @@ internal static class MeetingLibraryStatusResolver
     public static MeetingLibraryStatus Resolve(
         MeetingOutputRecord meeting,
         IReadOnlyList<CleanupWorkLedgerEntry> cleanup,
-        bool automaticCleanupEnabled)
+        bool automaticCleanupEnabled,
+        bool hasActionableDecision = false)
     {
         cleanup = cleanup.Where(item => item.Action != MeetingCleanupAction.GenerateSummary).ToArray();
-        if (cleanup.Any(item => item.State == CleanupWorkState.ManualReview ||
-            item.State == CleanupWorkState.Failed &&
-            (!MeetingCleanupWorkLedgerService.IsRetryableSafeWork(item) ||
-             !MeetingCleanupWorkLedgerService.IsTransientFailure(item.Detail) || item.AutomaticRetryCount >= 3)))
-            return new("Needs attention", MeetingViewWorkState.Failed);
+        if (hasActionableDecision) return new("Needs attention", MeetingViewWorkState.Blocked);
 
         var hasRetry = cleanup.Any(item =>
             item.State == CleanupWorkState.Failed &&
@@ -35,7 +32,7 @@ internal static class MeetingLibraryStatusResolver
         if (meeting.ManifestState == SessionState.Failed &&
             !(meeting.TranscriptionStage == StageExecutionState.Failed &&
               meeting.PublishedTranscript == MeetingRecommendationAvailability.Available))
-            return new("Needs attention", MeetingViewWorkState.Failed);
+            return new(string.Empty, MeetingViewWorkState.Unknown);
 
         var hasAudio = !string.IsNullOrWhiteSpace(meeting.AudioPath);
         var hasTranscript = !string.IsNullOrWhiteSpace(meeting.MarkdownPath) || !string.IsNullOrWhiteSpace(meeting.JsonPath);

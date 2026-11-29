@@ -5,6 +5,16 @@ namespace MeetingRecorder.Core.Tests;
 
 public sealed class BacklogExperienceResolverTests
 {
+    [Fact]
+    public void AStaleIdleSnapshotWithoutWorkDoesNotAskForARefresh()
+    {
+        var snapshot = Snapshot(ProcessingQueueRunState.Idle, 0, null, null, null, null,
+            observedAtUtc: NowUtc - BacklogExperienceResolver.MaximumFreshStatusAge - TimeSpan.FromSeconds(1));
+        var state = _resolver.Resolve(new BacklogExperienceInput(snapshot, null, null, NowUtc));
+        Assert.False(state.IsVisible);
+        Assert.False(state.HasAction);
+    }
+
     private static readonly DateTimeOffset NowUtc = new(2026, 9, 27, 18, 0, 0, TimeSpan.Zero);
     private readonly BacklogExperienceResolver _resolver = new();
 
@@ -35,11 +45,11 @@ public sealed class BacklogExperienceResolverTests
     }
 
     [Fact]
-    public void Resolve_Stale_Live_Snapshot_Requires_Refresh_And_Never_Claims_Idle_Or_Eta()
+    public void Resolve_Stale_Live_Snapshot_IsCheckedWithoutDemandingUserRefresh()
     {
         var snapshot = Snapshot(
-            ProcessingQueueRunState.Idle,
-            remaining: 0,
+            ProcessingQueueRunState.Processing,
+            remaining: 2,
             stageName: null,
             stageState: null,
             currentEta: TimeSpan.FromMinutes(1),
@@ -49,9 +59,9 @@ public sealed class BacklogExperienceResolverTests
         var state = _resolver.Resolve(new BacklogExperienceInput(snapshot, null, null, NowUtc));
 
         Assert.Equal(BacklogExperienceKind.RefreshRequired, state.Kind);
-        Assert.Equal("STATUS NEEDS REFRESH", state.Headline);
+        Assert.Equal("CHECKING STATUS", state.Headline);
         Assert.Contains("unavailable", state.OverallEtaText, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(BacklogRecoveryAction.RefreshStatus, state.RecoveryAction);
+        Assert.False(state.HasAction);
     }
 
     [Fact]
@@ -68,7 +78,7 @@ public sealed class BacklogExperienceResolverTests
         Assert.Equal(BacklogExperienceKind.RefreshRequired, state.Kind);
         Assert.Equal(3, state.RemainingCount);
         Assert.DoesNotContain("QUEUED", state.Headline, StringComparison.OrdinalIgnoreCase);
-        Assert.Equal(BacklogRecoveryAction.RefreshStatus, state.RecoveryAction);
+        Assert.False(state.HasAction);
     }
 
     [Fact]
@@ -92,18 +102,16 @@ public sealed class BacklogExperienceResolverTests
     }
 
     [Theory]
-    [InlineData(MeetingPrimaryRecommendationKind.RecoverTranscript, MeetingRecommendationActionTarget.MeetingDetails, "Failed", "RetryTranscript", "Review transcript recovery")]
-    [InlineData(MeetingPrimaryRecommendationKind.ReviewMissingTranscript, MeetingRecommendationActionTarget.MeetingDetails, "Failed", "InspectSource", "Inspect source")]
-    [InlineData(MeetingPrimaryRecommendationKind.Blocked, MeetingRecommendationActionTarget.SettingsSetup, "NeedsSetup", "OpenSetup", "Open setup")]
-    [InlineData(MeetingPrimaryRecommendationKind.Blocked, MeetingRecommendationActionTarget.CheckAgain, "NeedsDecision", "ExplainUnrecoverableSource", "Review recovery")]
-    [InlineData(MeetingPrimaryRecommendationKind.RepairSpeakerLabels, MeetingRecommendationActionTarget.MeetingDetails, "NeedsDecision", "RunSpeakerLabelsLater", "Review speaker labels")]
-    [InlineData(MeetingPrimaryRecommendationKind.ReviewProcessing, MeetingRecommendationActionTarget.MeetingDetails, "NeedsDecision", "ProcessThisFirst", "Review processing priority")]
-    public void Resolve_Failed_Recovery_Metadata_Maps_Each_Safe_Route(
+    [InlineData(MeetingPrimaryRecommendationKind.RecoverTranscript, MeetingRecommendationActionTarget.MeetingDetails, false)]
+    [InlineData(MeetingPrimaryRecommendationKind.ReviewMissingTranscript, MeetingRecommendationActionTarget.MeetingDetails, false)]
+    [InlineData(MeetingPrimaryRecommendationKind.Blocked, MeetingRecommendationActionTarget.SettingsSetup, true)]
+    [InlineData(MeetingPrimaryRecommendationKind.Blocked, MeetingRecommendationActionTarget.CheckAgain, false)]
+    [InlineData(MeetingPrimaryRecommendationKind.RepairSpeakerLabels, MeetingRecommendationActionTarget.MeetingDetails, false)]
+    [InlineData(MeetingPrimaryRecommendationKind.ReviewProcessing, MeetingRecommendationActionTarget.MeetingDetails, false)]
+    public void Resolve_Failed_Recovery_OnlyPromotesAConcreteSetupAction(
         MeetingPrimaryRecommendationKind recommendationKind,
         MeetingRecommendationActionTarget recommendationTarget,
-        string expectedKind,
-        string expectedAction,
-        string expectedLabel)
+        bool needsSetup)
     {
         var recovery = new BacklogRecoveryMetadata(
             "2026-09-27_180000_teams_planning-review",
@@ -120,18 +128,17 @@ public sealed class BacklogExperienceResolverTests
             recovery,
             NowUtc));
 
-        Assert.Equal(expectedKind, state.Kind.ToString());
-        Assert.Equal(expectedAction, state.RecoveryAction.ToString());
-        Assert.Equal(expectedLabel, state.ActionLabel);
-        Assert.True(state.HasAction);
+        Assert.Equal(needsSetup, state.HasAction);
+        Assert.Equal(needsSetup ? BacklogExperienceKind.NeedsSetup : BacklogExperienceKind.Idle, state.Kind);
+        if (needsSetup) Assert.Equal(BacklogRecoveryAction.OpenSetup, state.RecoveryAction);
         Assert.DoesNotContain("manifest", state.Detail, StringComparison.OrdinalIgnoreCase);
     }
 
     [Theory]
-    [InlineData("transcription", "RetryTranscript")]
-    [InlineData("diarization", "RunSpeakerLabelsLater")]
-    [InlineData("publish", "PublishTranscriptFirst")]
-    public void Resolve_Failed_Live_Stage_Maps_A_Guided_Recovery_Action(string stageName, string expectedAction)
+    [InlineData("transcription")]
+    [InlineData("diarization")]
+    [InlineData("publish")]
+    public void Resolve_Failed_Live_Stage_DoesNotAskUserToDiagnoseIt(string stageName)
     {
         var snapshot = Snapshot(
             ProcessingQueueRunState.Processing,
@@ -143,10 +150,9 @@ public sealed class BacklogExperienceResolverTests
 
         var state = _resolver.Resolve(new BacklogExperienceInput(snapshot, null, null, NowUtc));
 
-        Assert.Equal(BacklogExperienceKind.Failed, state.Kind);
-        Assert.Equal(expectedAction, state.RecoveryAction.ToString());
-        Assert.Equal(MeetingRecommendationActionTarget.MeetingDetails, state.ActionTarget);
-        Assert.Contains("did not complete", state.Detail, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(BacklogExperienceKind.Processing, state.Kind);
+        Assert.False(state.HasAction);
+        Assert.Contains("being checked", state.Detail, StringComparison.OrdinalIgnoreCase);
     }
 
     private static ProcessingQueueStatusSnapshot Snapshot(

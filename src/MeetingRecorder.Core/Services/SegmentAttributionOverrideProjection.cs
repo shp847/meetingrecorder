@@ -27,7 +27,11 @@ internal static class SegmentAttributionOverrideProjectionService
                 current is null ? [] : [current], canonicalBySpeakerId);
             effectiveSegments.Add(segment with { SpeakerLabel = attribution.DisplayLabel });
             rows.Add(new MeetingTranscriptSegmentRow(
-                segment.Start.ToString(@"hh\:mm\:ss"),
+                segment.RecoveryTimestampRelative
+                    ? $"{segment.RecoveryPart} + {segment.Start:hh\\:mm\\:ss}"
+                    : segment.RecoveryPart is not null
+                        ? $"{segment.RecoveryPart} · {segment.Start:hh\\:mm\\:ss}"
+                        : segment.Start.ToString(@"hh\:mm\:ss"),
                 attribution.DisplayLabel,
                 segment.Text,
                 segment.SpeakerId,
@@ -39,7 +43,8 @@ internal static class SegmentAttributionOverrideProjectionService
                 GetEffectiveSpeakerKey(segment, attribution, current, canonicalBySpeakerId),
                 SourceSegmentId: segment.SourceSegmentId ?? segment.SegmentId,
                 SelectionCorrectionId: GetSelectionCorrectionId(current),
-                SourceTextOffset: segment.SourceTextOffset));
+                SourceTextOffset: segment.SourceTextOffset,
+                RecoveryPart: segment.RecoveryPart));
         }
 
         return new SegmentAttributionOverrideProjection(effectiveSegments, rows);

@@ -218,6 +218,13 @@ public partial class MeetingDetailWindow : Window
     internal event EventHandler? OpenAudioRequested;
 
     internal event EventHandler? OpenFolderRequested;
+    internal event EventHandler? OpenRecoveredPortionsRequested;
+
+    internal void SetRecoveredPortionsAvailable(bool available) =>
+        RecoveredPortionsLink.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
+
+    private void RecoveredPortionsLink_OnClick(object sender, RoutedEventArgs e) =>
+        OpenRecoveredPortionsRequested?.Invoke(this, EventArgs.Empty);
 
     internal event EventHandler<MeetingDetailTextEventArgs>? RenameRequested;
 

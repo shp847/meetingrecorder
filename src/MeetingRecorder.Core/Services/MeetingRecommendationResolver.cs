@@ -17,6 +17,7 @@ public enum MeetingRecommendationAvailability
     Stale = 4,
     Invalid = 5,
     TooLarge = 6,
+    Partial = 7,
 }
 
 public enum MeetingRecommendationProcessingState
@@ -188,66 +189,65 @@ public sealed class MeetingRecommendationResolver
 
         if (input.SessionState == SessionState.Failed && input.Transcript is MeetingRecommendationAvailability.Unknown or MeetingRecommendationAvailability.Stale)
         {
-            return Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Blocked,
-                "Check transcript status", "Existing transcript files could not be verified after the earlier failure.",
-                MeetingRecommendationSeverity.High, MeetingRecommendationActionTarget.CheckAgain,
-                eligible: true, blockReason: "Check the meeting files before retrying.", reasonCode: "transcript-unverified");
+            return Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Evaluating,
+                "Checking transcript", "The app is checking the available meeting files.",
+                MeetingRecommendationSeverity.Information, MeetingRecommendationActionTarget.None,
+                eligible: false, reasonCode: "transcript-unverified");
         }
         if (input.SessionState == SessionState.Failed && input.Transcript == MeetingRecommendationAvailability.Available &&
             input.TranscriptionStage is not null and not StageExecutionState.Failed)
         {
             return Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Blocked,
-                "Review incomplete meeting", "A later processing stage failed; the published transcript is available.",
-                MeetingRecommendationSeverity.High, MeetingRecommendationActionTarget.MeetingDetails,
-                eligible: true, blockReason: "Review the meeting's processing status.", reasonCode: "other-failed-stage");
+                "Transcript available", "The transcript is available; an earlier processing step did not finish.",
+                MeetingRecommendationSeverity.Information, MeetingRecommendationActionTarget.None,
+                eligible: false, reasonCode: "other-failed-stage");
         }
         var transcriptNeedsRecovery = input.Transcript == MeetingRecommendationAvailability.Missing;
         if (transcriptNeedsRecovery && input.SessionState == SessionState.Failed &&
-            input.TranscriptionStage is not null and not StageExecutionState.Failed)
+            input.TranscriptionStage is not null and not StageExecutionState.Failed and not StageExecutionState.Succeeded)
         {
             return Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Blocked,
-                "Review incomplete meeting", "The meeting did not finish, but the failed stage is not confirmed as transcription.",
-                MeetingRecommendationSeverity.High, MeetingRecommendationActionTarget.MeetingDetails,
-                eligible: true, blockReason: "Review the meeting before retrying.", reasonCode: "other-failed-stage");
+                "Transcript unavailable", "The meeting did not finish and its transcript is unavailable.",
+                MeetingRecommendationSeverity.Information, MeetingRecommendationActionTarget.None,
+                eligible: false, reasonCode: "other-failed-stage");
         }
         if (transcriptNeedsRecovery)
         {
-            if (input.RecoverableSource == MeetingRecommendationAvailability.Available && input.RecoveryInputsWithinConfiguredFolders == false)
+            if (input.RecoverableSource is (MeetingRecommendationAvailability.Available or MeetingRecommendationAvailability.Partial) && input.RecoveryInputsWithinConfiguredFolders == false)
                 return Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Blocked,
-                    "Review source audio", "Source audio is outside the configured meeting folders, so automatic recovery needs review.",
-                    MeetingRecommendationSeverity.High, MeetingRecommendationActionTarget.MeetingDetails,
-                    eligible: true, blockReason: "Review the source location before retrying.", reasonCode: "source-outside-meeting-folders");
+                    "Transcript unavailable", "The recording is outside the configured meeting folders and cannot be recovered automatically.",
+                    MeetingRecommendationSeverity.Information, MeetingRecommendationActionTarget.None,
+                    eligible: false, reasonCode: "source-outside-meeting-folders");
             return input.RecoverableSource switch
             {
-                MeetingRecommendationAvailability.Available => ResolveRecoverySetup(input, evaluatedAtUtc),
+                MeetingRecommendationAvailability.Available or MeetingRecommendationAvailability.Partial => ResolveRecoverySetup(input, evaluatedAtUtc),
                 MeetingRecommendationAvailability.Invalid => Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Blocked,
-                    "Review source audio", "A source audio file is damaged or is not a readable WAV file.",
-                    MeetingRecommendationSeverity.High, MeetingRecommendationActionTarget.MeetingDetails,
-                    eligible: true, blockReason: "Review the original audio before retrying.", reasonCode: "source-invalid"),
+                    "Transcript unavailable", "The saved audio is damaged, so a complete transcript could not be recovered.",
+                    MeetingRecommendationSeverity.Information, MeetingRecommendationActionTarget.None,
+                    eligible: false, reasonCode: "source-invalid"),
                 MeetingRecommendationAvailability.TooLarge => Build(input, evaluatedAtUtc, MeetingPrimaryRecommendationKind.Blocked,
-                    "Review source audio", "The combined source audio is too large for automatic WAV processing.",
-                    MeetingRecommendationSeverity.High, MeetingRecommendationActionTarget.MeetingDetails,
-                    eligible: true, blockReason: "Review the original audio before retrying.", reasonCode: "source-too-large"),
+                    "Transcript unavailable", "The saved audio is too large for the current recovery process.",
+                    MeetingRecommendationSeverity.Information, MeetingRecommendationActionTarget.None,
+                    eligible: false, reasonCode: "source-too-large"),
                 MeetingRecommendationAvailability.Missing or MeetingRecommendationAvailability.Disabled => Build(
                     input,
                     evaluatedAtUtc,
                     MeetingPrimaryRecommendationKind.Blocked,
-                    "Transcript recovery is blocked",
-                    "A recoverable source audio file is not available for this meeting.",
-                    MeetingRecommendationSeverity.High,
-                    MeetingRecommendationActionTarget.CheckAgain,
-                    eligible: true,
-                    blockReason: "Add or restore the source audio, then check again."),
+                    "Transcript unavailable",
+                    "The recording needed to recover this transcript is unavailable.",
+                    MeetingRecommendationSeverity.Information,
+                    MeetingRecommendationActionTarget.None,
+                    eligible: false,
+                    reasonCode: "source-missing"),
                 _ => Build(
                     input,
                     evaluatedAtUtc,
                     MeetingPrimaryRecommendationKind.Blocked,
-                    "Check transcript recovery",
-                    "Transcript recovery cannot be offered until source availability is confirmed.",
-                    MeetingRecommendationSeverity.High,
-                    MeetingRecommendationActionTarget.CheckAgain,
-                    eligible: true,
-                    blockReason: "Refresh the meeting catalog to confirm the source audio."),
+                    "Checking recording",
+                    "The app is checking whether the recording can be recovered.",
+                    MeetingRecommendationSeverity.Information,
+                    MeetingRecommendationActionTarget.None,
+                    eligible: false),
             };
         }
 
@@ -406,11 +406,13 @@ public sealed class MeetingRecommendationResolver
                 input,
                 evaluatedAtUtc,
                 MeetingPrimaryRecommendationKind.RecoverTranscript,
-                "Review transcript recovery",
-                "A failed or missing transcript can be recovered from the available source audio.",
-                MeetingRecommendationSeverity.High,
-                MeetingRecommendationActionTarget.MeetingDetails,
-                eligible: true),
+                "Transcript recovery available",
+                input.RecoverableSource == MeetingRecommendationAvailability.Partial
+                    ? "Available portions can be recovered as an incomplete transcript."
+                    : "The available recording can be used to recover the transcript.",
+                MeetingRecommendationSeverity.Information,
+                MeetingRecommendationActionTarget.None,
+                eligible: false),
             MeetingRecommendationAvailability.Missing or MeetingRecommendationAvailability.Disabled => Build(
                 input,
                 evaluatedAtUtc,

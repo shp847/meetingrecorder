@@ -15,7 +15,7 @@ public sealed class MeetingLibraryStatusResolverTests
     }
 
     [Fact]
-    public void Transient_Retry_Is_Processing_And_Exhaustion_Needs_Attention()
+    public void Transient_Retry_Is_Processing_And_Exhaustion_Is_Quiet()
     {
         var failure = new CleanupWorkLedgerEntry("item", CleanupWorkState.Failed, DateTimeOffset.UtcNow,
             Detail: "Temporary timeout", Action: MeetingCleanupAction.GenerateSpeakerLabels);
@@ -24,7 +24,18 @@ public sealed class MeetingLibraryStatusResolverTests
         Assert.Equal("Retry scheduled", retry.Label);
         Assert.Equal(MeetingViewWorkState.RetryNeeded, retry.WorkState);
         Assert.Equal("Cleanup paused", MeetingLibraryStatusResolver.Resolve(Meeting(), [failure], false).Label);
-        Assert.Equal(MeetingViewWorkState.Failed, exhausted.WorkState);
+        Assert.Equal(MeetingViewWorkState.Complete, exhausted.WorkState);
+        Assert.Equal("Needs attention", MeetingLibraryStatusResolver.Resolve(Meeting(), [failure], true, hasActionableDecision: true).Label);
+    }
+
+    [Fact]
+    public void UnrecoverableFailureIsNotPromotedInTheMeetingList()
+    {
+        var meeting = Meeting() with { ManifestState = SessionState.Failed, AudioPath = null, MarkdownPath = null,
+            TranscriptionStage = StageExecutionState.Failed, PublishedTranscript = MeetingRecommendationAvailability.Missing };
+        var status = MeetingLibraryStatusResolver.Resolve(meeting, [], true);
+        Assert.Equal(string.Empty, status.Label);
+        Assert.Equal(MeetingViewWorkState.Unknown, status.WorkState);
     }
 
     [Fact]

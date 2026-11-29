@@ -55,6 +55,9 @@
                                    Margin="0,4,0,0"
                                    Foreground="{StaticResource AppMutedTextBrush}"
                                    TextWrapping="Wrap" />
+                        <TextBlock x:Name="RecoveredPortionsLink" Margin="0,4,0,0" Visibility="Collapsed">
+                            <Hyperlink Click="RecoveredPortionsLink_OnClick">Open recovered audio portions</Hyperlink>
+                        </TextBlock>
                         <TextBlock x:Name="DetailTaskCenterFreshnessTextBlock"
                                    Visibility="Collapsed" />
                     </StackPanel>

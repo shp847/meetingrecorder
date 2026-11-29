@@ -383,6 +383,176 @@ public sealed class SessionProcessorTests
     }
 
     [Fact]
+    public async Task ProtectedRecoveryPublishesPriorStagedTranscriptWithoutDiscardingItsEdits()
+    {
+        var context = await CreateQueuedSessionWithExistingAudioAsync(skipSpeakerLabeling: true);
+        try
+        {
+            var manifest = await context.ManifestStore.LoadAsync(context.ManifestPath);
+            var stem = context.PathBuilder.BuildFileStem(manifest.Platform, manifest.StartedAtUtc, manifest.DetectedTitle);
+            var processing = Path.Combine(context.SessionRoot, "processing");
+            var stagedMd = Path.Combine(processing, stem + ".md");
+            var stagedJson = Path.Combine(processing, stem + ".json");
+            var segments = new[] { new TranscriptSegment(TimeSpan.Zero, TimeSpan.FromSeconds(1), null, null, "Edited words") };
+            var document = System.Text.Json.Nodes.JsonNode.Parse(new TranscriptRenderer().RenderJson(manifest, segments))!.AsObject();
+            document["userEditMarker"] = "keep my edit";
+            await File.WriteAllTextAsync(stagedMd, "# Meeting\n\n## Transcript\n\nMy edited transcript text.");
+            await File.WriteAllTextAsync(stagedJson, document.ToJsonString());
+            var beforeMd = await File.ReadAllBytesAsync(stagedMd);
+            var beforeJson = await File.ReadAllBytesAsync(stagedJson);
+            var failed = manifest with { State = SessionState.Failed,
+                TranscriptionStatus = new ProcessingStageStatus("transcription", StageExecutionState.Succeeded, DateTimeOffset.UtcNow, "done") };
+            await context.ManifestStore.SaveAsync(failed, context.ManifestPath);
+            var catalog = new MeetingOutputCatalogService(context.PathBuilder);
+            var priorMeeting = Assert.Single(catalog.ListMeetings(context.AudioDir, context.TranscriptDir, context.WorkDir), item => item.Stem == stem);
+            Assert.True(priorMeeting.HasUsablePriorTranscript);
+            Assert.True(await MeetingRecorder.App.Services.AutomaticTranscriptRecoveryGuard.HasUsablePriorTranscriptAsync(priorMeeting, failed, CancellationToken.None));
+            manifest = manifest with { State = SessionState.Queued,
+                ProcessingOverrides = new MeetingProcessingOverrides(null, null, SkipSpeakerLabeling: true, ForceTranscription: true,
+                    ProtectExistingPublishedArtifacts: true, ReusePriorTranscriptForRecovery: true) };
+            await context.ManifestStore.SaveAsync(manifest, context.ManifestPath);
+            var provider = new TrackingTranscriptionProvider();
+            var processor = new SessionProcessor(context.ManifestStore, context.PathBuilder, new WaveChunkMerger(), provider,
+                new TrackingDiarizationProvider(), new TranscriptRenderer(), new FilePublishService());
+            var published = await processor.ProcessAsync(context.ManifestPath, context.CreateConfig());
+            Assert.Equal(0, provider.CallCount);
+            Assert.Contains("My edited transcript text", await File.ReadAllTextAsync(published.MarkdownPath));
+            Assert.Contains("original recording could not be verified", await File.ReadAllTextAsync(published.MarkdownPath));
+            Assert.Contains("keep my edit", await File.ReadAllTextAsync(published.JsonPath));
+            Assert.Equal(beforeMd, await File.ReadAllBytesAsync(stagedMd));
+            Assert.Equal(beforeJson, await File.ReadAllBytesAsync(stagedJson));
+        }
+        finally { DeleteDirectory(context.Root); }
+    }
+
+    [Fact]
+    public async Task PartialRecoveryPublishesAvailablePortionsWithHonestTimingAndCanResumeAfterConflict()
+    {
+        var context = await CreateQueuedSessionWithExistingAudioAsync(skipSpeakerLabeling: true);
+        try
+        {
+            var manifest = await context.ManifestStore.LoadAsync(context.ManifestPath);
+            var first = Path.Combine(context.SessionRoot, "first.wav");
+            var missing = Path.Combine(context.SessionRoot, "missing.wav");
+            var last = Path.Combine(context.SessionRoot, "last.wav");
+            await WriteSilentWaveFileAsync(first, TimeSpan.FromSeconds(1));
+            await WriteSilentWaveFileAsync(last, TimeSpan.FromSeconds(1));
+            var originalFirst = await File.ReadAllBytesAsync(first);
+            var originalLast = await File.ReadAllBytesAsync(last);
+            var paths = new[] { first, missing, last };
+            manifest = manifest with { State = SessionState.Failed, EndedAtUtc = manifest.StartedAtUtc.AddSeconds(3),
+                MergedAudioPath = null, RawChunkPaths = paths,
+                TranscriptionStatus = new ProcessingStageStatus("transcription", StageExecutionState.Failed, DateTimeOffset.UtcNow, "missing audio"),
+                LoopbackCaptureSegments = [new LoopbackCaptureSegment(manifest.StartedAtUtc, manifest.StartedAtUtc.AddSeconds(3), paths, "id", "device", "role")],
+                ProcessingOverrides = new MeetingProcessingOverrides(null, null, ProtectExistingPublishedArtifacts: true, RecoverPartialAudio: true) };
+            await context.ManifestStore.SaveAsync(manifest, context.ManifestPath);
+            Directory.CreateDirectory(context.AudioDir);
+            var stem = context.PathBuilder.BuildFileStem(manifest.Platform, manifest.StartedAtUtc, manifest.DetectedTitle);
+            var catalog = new MeetingOutputCatalogService(context.PathBuilder);
+            var before = Assert.Single(catalog.ListMeetings(context.AudioDir, context.TranscriptDir, context.WorkDir), item => item.Stem == stem);
+            Assert.Equal(MeetingRecommendationAvailability.Partial, before.RecoverySource);
+            Assert.True(before.RecoveryInputsWithinConfiguredFolders);
+            var conflict = Path.Combine(context.AudioDir, stem + ".wav");
+            await File.WriteAllTextAsync(conflict, "existing audio");
+            var provider = new TrackingTranscriptionProvider();
+            var processor = new SessionProcessor(context.ManifestStore, context.PathBuilder, new WaveChunkMerger(), provider,
+                new TrackingDiarizationProvider(), new TranscriptRenderer(), new FilePublishService());
+
+            await Assert.ThrowsAsync<IOException>(() => processor.ProcessAsync(context.ManifestPath, context.CreateConfig()));
+            Assert.Equal("existing audio", await File.ReadAllTextAsync(conflict));
+            Assert.Equal(2, provider.CallCount);
+            var failedAttempt = await context.ManifestStore.LoadAsync(context.ManifestPath);
+            Assert.False(await PartialAudioRecoveryProcessor.CanResumeAsync(failedAttempt, context.ManifestPath, stem, context.CreateConfig(), CancellationToken.None));
+            File.Delete(conflict); // The test fixture removes its own simulated conflict.
+            Assert.True(await PartialAudioRecoveryProcessor.CanResumeAsync(failedAttempt, context.ManifestPath, stem, context.CreateConfig(), CancellationToken.None));
+            var output = await processor.ProcessAsync(context.ManifestPath, context.CreateConfig());
+            Assert.Equal(2, provider.CallCount); // Resume the staged transaction without transcribing again.
+            var final = await context.ManifestStore.LoadAsync(context.ManifestPath);
+            Assert.NotNull(final.PartialAudioRecovery);
+            Assert.Single(final.PartialAudioRecovery!.Gaps);
+            Assert.Equal(2, final.PartialAudioRecovery.Parts.Count);
+            Assert.Contains("incomplete", await File.ReadAllTextAsync(output.MarkdownPath), StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("system audio 3 + 00:00:00", await File.ReadAllTextAsync(output.MarkdownPath));
+            var read = MeetingTranscriptDocumentReader.Read(output.JsonPath, output.MarkdownPath);
+            Assert.Equal(2, read.StructuredSegments.Count);
+            Assert.True(read.StructuredSegments[1].RecoveryTimestampRelative);
+            var meeting = Assert.Single(catalog.ListMeetings(context.AudioDir, context.TranscriptDir, context.WorkDir), item => item.Stem == stem);
+            Assert.True(meeting.IsPartialRecovery);
+            await PublishedSessionWorkCleanupService.PrunePublishedSessionAsync(context.ManifestStore, context.ManifestPath,
+                final with { ProcessingOverrides = null }, context.AudioDir);
+            Assert.Equal(originalFirst, await File.ReadAllBytesAsync(first));
+            Assert.Equal(originalLast, await File.ReadAllBytesAsync(last));
+        }
+        finally { DeleteDirectory(context.Root); }
+    }
+
+    [Fact]
+    public async Task RecoverySnapshotRejectsContradictoryIdentityAndInvalidTiming()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var audio = Path.Combine(root, "audio.wav");
+            await WriteSilentWaveFileAsync(audio, TimeSpan.FromSeconds(1));
+            var snapshot = Path.Combine(root, "snapshot.json");
+            await File.WriteAllTextAsync(snapshot, """
+                { "sessionId": "another-session", "segments": [{ "start": "00:00:00", "end": "00:00:01", "text": "Words" }] }
+                """);
+            Assert.Null(await SessionProcessor.TryLoadRecoverySnapshotAsync(snapshot, "expected", audio, CancellationToken.None));
+            await File.WriteAllTextAsync(snapshot, """
+                { "segments": [{ "start": "00:00:00", "end": "00:30:00", "text": "Words" }] }
+                """);
+            Assert.Null(await SessionProcessor.TryLoadRecoverySnapshotAsync(snapshot, "expected", audio, CancellationToken.None));
+            await File.WriteAllTextAsync(snapshot, """
+                { "sessionId": "expected", "sourceSha256": "WRONG", "segments": [{ "start": "00:00:00", "end": "00:00:01", "text": "Words" }] }
+                """);
+            Assert.Null(await SessionProcessor.TryLoadRecoverySnapshotAsync(snapshot, "expected", audio, CancellationToken.None));
+        }
+        finally { DeleteDirectory(root); }
+    }
+
+    [Fact]
+    public async Task ProtectedRecoveryReusesLikelyLegacySnapshotAndLabelsItsUncertainty()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var pathBuilder = new ArtifactPathBuilder();
+            var workDir = Path.Combine(root, "work");
+            var audioDir = Path.Combine(root, "audio");
+            var transcriptDir = Path.Combine(root, "transcripts");
+            Directory.CreateDirectory(workDir);
+            var store = new SessionManifestStore(pathBuilder);
+            var manifest = await store.CreateAsync(workDir, MeetingPlatform.Teams, "Recovery", Array.Empty<DetectionSignal>());
+            var sessionRoot = Path.Combine(workDir, manifest.SessionId);
+            var manifestPath = Path.Combine(sessionRoot, "manifest.json");
+            var audio = Path.Combine(sessionRoot, "processing", "existing.wav");
+            await WriteSilentWaveFileAsync(audio, TimeSpan.FromSeconds(1));
+            var snapshot = SessionProcessor.GetPersistedTranscriptionSnapshotPath(Path.Combine(sessionRoot, "processing"));
+            await File.WriteAllTextAsync(snapshot, """
+                { "segments": [{ "start": "00:00:00", "end": "00:00:01", "text": "Earlier words" }], "language": "en" }
+                """);
+            await store.SaveAsync(manifest with { State = SessionState.Queued, MergedAudioPath = audio,
+                ProcessingOverrides = new MeetingProcessingOverrides(null, null, SkipSpeakerLabeling: true,
+                    ForceTranscription: true, ProtectExistingPublishedArtifacts: true, ReusePriorTranscriptForRecovery: true) }, manifestPath);
+            var provider = new TrackingTranscriptionProvider();
+            var processor = new SessionProcessor(store, pathBuilder, new WaveChunkMerger(), provider,
+                new TrackingDiarizationProvider(), new TranscriptRenderer(), new FilePublishService());
+            var output = await processor.ProcessAsync(manifestPath, new AppConfig { WorkDir = workDir,
+                AudioOutputDir = audioDir, TranscriptOutputDir = transcriptDir, TranscriptionModelPath = Path.Combine(root, "dummy.bin") });
+            Assert.Equal(0, provider.CallCount);
+            Assert.Contains("Earlier words", await File.ReadAllTextAsync(output.MarkdownPath));
+            Assert.Contains("original recording could not be verified", await File.ReadAllTextAsync(output.MarkdownPath));
+            Assert.Contains("original recording could not be verified", await File.ReadAllTextAsync(output.JsonPath));
+            Assert.NotNull((await store.LoadAsync(manifestPath)).TranscriptRecoveryNote);
+            Assert.True(File.Exists(snapshot));
+        }
+        finally { DeleteDirectory(root); }
+    }
+
+    [Fact]
     public async Task ProcessAsync_Reuses_A_Persisted_Transcription_Snapshot_For_A_Repaired_Session()
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));

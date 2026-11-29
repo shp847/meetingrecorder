@@ -7,6 +7,44 @@ namespace MeetingRecorder.Core.Tests;
 
 public sealed class MeetingCleanupAutoApplyPlannerTests : IDisposable
 {
+    [Fact]
+    public void ReconsidersALinkedLegacyTranscriptFailureWithoutInventingItsHistory()
+    {
+        var ledger = new MeetingCleanupWorkLedgerService(Path.Combine(_root, "legacy-no-action.json"));
+        var recommendation = CreateRecommendation("RegenerateTranscript|meeting|missing|meeting||",
+            MeetingCleanupAction.RegenerateTranscript, MeetingCleanupConfidence.High, canApplyAutomatically: true);
+        ledger.Record(recommendation.Fingerprint, CleanupWorkState.ManualReview, detail: "older failure");
+        Assert.Single(MeetingCleanupAutoApplyPlanner.GetEligibleScheduledRecommendations([recommendation], ledger, _ => true));
+        var entry = Assert.Single(ledger.GetEntries());
+        Assert.Equal("older failure", entry.Detail);
+        Assert.Equal(MeetingCleanupAction.RegenerateTranscript, entry.Action);
+    }
+
+    [Fact]
+    public void ANewSafeRecoveryPolicyReconsidersAnOlderFailureOnlyOnce()
+    {
+        var ledger = new MeetingCleanupWorkLedgerService(Path.Combine(_root, "legacy-retry.json"));
+        var recommendation = CreateRecommendation("retry", MeetingCleanupAction.RegenerateTranscript,
+            MeetingCleanupConfidence.High, canApplyAutomatically: true);
+        ledger.Record("retry", CleanupWorkState.ManualReview, detail: "earlier failure", action: MeetingCleanupAction.RegenerateTranscript);
+        Assert.Single(MeetingCleanupAutoApplyPlanner.GetEligibleScheduledRecommendations([recommendation], ledger, _ => true));
+        ledger.Record("retry", CleanupWorkState.Failed, detail: "new failure", action: MeetingCleanupAction.RegenerateTranscript);
+        Assert.Empty(MeetingCleanupAutoApplyPlanner.GetEligibleScheduledRecommendations([recommendation], ledger, _ => true));
+        Assert.Equal(1, Assert.Single(ledger.GetEntries()).RecoveryPolicyVersion);
+    }
+
+    [Fact]
+    public void HistoricalFailuresWithoutAnActionRemainInHistoryAndDoNotDemandAttention()
+    {
+        var ledger = new MeetingCleanupWorkLedgerService(Path.Combine(_root, "no-attention-ledger.json"));
+        ledger.Record("Merge|old|missing|old,other||", CleanupWorkState.Failed, detail: "A published audio file could not be found.");
+        var status = MeetingCleanupAutoApplyPlanner.BuildSchedulerStatus([], ledger, _ => false, _ => false);
+
+        Assert.Empty(status.AttentionItems);
+        Assert.Equal(0, status.ReviewRequiredCount);
+        Assert.Contains(status.LedgerEntries, entry => entry.State == CleanupWorkState.Failed && entry.Detail == "A published audio file could not be found.");
+    }
+
     private readonly string _root;
     private readonly MeetingCleanupAutoApplyCacheService _cacheService;
 
@@ -188,7 +226,7 @@ public sealed class MeetingCleanupAutoApplyPlannerTests : IDisposable
     }
 
     [Fact]
-    public void AttentionSnapshot_Includes_UnlinkedWork_And_Excludes_AcknowledgedHistory()
+    public void AttentionSnapshot_PreservesHistory_AndRequiresAConcreteDecision()
     {
         var ledger = new MeetingCleanupWorkLedgerService(Path.Combine(_root, "attention-ledger.json"));
         var linked = CreateRecommendation("linked", MeetingCleanupAction.Merge, MeetingCleanupConfidence.High, false);
@@ -200,9 +238,12 @@ public sealed class MeetingCleanupAutoApplyPlannerTests : IDisposable
 
         var status = MeetingCleanupAutoApplyPlanner.BuildSchedulerStatus([linked], ledger, _ => false, _ => false);
 
-        Assert.Equal(2, status.ReviewRequiredCount);
-        Assert.Equal(["linked", "old-failure"], status.AttentionItems.Select(item => item.Fingerprint).Order().ToArray());
-        Assert.True(status.AttentionItems.Single(item => item.Fingerprint == "old-failure").IsUnlinked);
+        Assert.Equal(0, status.ReviewRequiredCount);
+        Assert.Empty(status.AttentionItems);
+        Assert.Contains(status.LedgerEntries, item => item.Fingerprint == "old-failure" && item.State == CleanupWorkState.Failed);
+        var actionable = MeetingCleanupAutoApplyPlanner.BuildSchedulerStatus([linked], ledger, _ => false, _ => false,
+            hasActionableDecision: (entry, recommendation) => entry?.Fingerprint == "linked" && recommendation is not null);
+        Assert.Equal("linked", Assert.Single(actionable.AttentionItems).Fingerprint);
         var historical = new MeetingCleanupWorkLedgerService(Path.Combine(_root, "attention-ledger.json")).GetEntries().Single(item => item.Fingerprint == "unlinked");
         Assert.Equal(CleanupWorkState.AcknowledgedUnknown, historical.State);
         Assert.Equal("Unknown outcome", historical.Detail);
@@ -249,7 +290,8 @@ public sealed class MeetingCleanupAutoApplyPlannerTests : IDisposable
 
         Assert.Equal(0, status.EligibleNowCount);
         Assert.Equal(0, status.RetryableFailedCount);
-        Assert.Equal(1, status.ReviewRequiredCount);
+        Assert.Equal(0, status.ReviewRequiredCount);
+        Assert.Contains(status.LedgerEntries, entry => entry.Fingerprint == "missing" && entry.State == CleanupWorkState.Failed);
     }
 
     [Fact]
@@ -338,7 +380,8 @@ public sealed class MeetingCleanupAutoApplyPlannerTests : IDisposable
         Assert.Equal(0, status.RetryableFailedCount);
         Assert.Equal(0, status.ResolvedCount);
         Assert.Equal(0, status.DeferredCount);
-        Assert.Equal(1, status.ReviewRequiredCount);
+        Assert.Equal(0, status.ReviewRequiredCount);
+        Assert.Contains(status.LedgerEntries, entry => entry.Fingerprint == "merge-hold" && entry.State == CleanupWorkState.ManualReview);
     }
 
     [Fact]

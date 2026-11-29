@@ -78,6 +78,15 @@ public sealed class MeetingViewPresetResolverTests
     }
 
     [Fact]
+    public void NeedsAttentionShowsOnlyMeetingsWithAUsefulAction()
+    {
+        var state = _resolver.Resolve(new MeetingViewPresetInput(MeetingsViewPreset.NeedsAttention, CustomView(),
+            [Item("old-failure", MeetingViewWorkState.Failed), Item("missing-audio", MeetingViewWorkState.Blocked),
+             Item("setup", MeetingViewWorkState.Blocked, hasRecommendation: true)], null, ArchiveCatalogAvailable: true));
+        Assert.Equal(new[] { "setup" }, state.ScopedMeetingIds);
+    }
+
+    [Fact]
     public void Resolve_Reports_No_Meetings_Yet_When_The_Catalog_Has_No_Rows()
     {
         var state = _resolver.Resolve(new MeetingViewPresetInput(
@@ -158,7 +167,7 @@ public sealed class MeetingViewPresetResolverTests
     [
         Item("recent-1", MeetingViewWorkState.Complete, searchText: "Weekly planning"),
         Item("recent-2", MeetingViewWorkState.Unknown, searchText: "Partner update"),
-        Item("attention-1", MeetingViewWorkState.Failed, searchText: "Invoices review"),
+        Item("attention-1", MeetingViewWorkState.Failed, hasRecommendation: true, searchText: "Invoices review"),
         Item("processing-1", MeetingViewWorkState.Processing, searchText: "Transcript running"),
         Item("archived-1", MeetingViewWorkState.Complete, isArchived: true, searchText: "Old review"),
     ];

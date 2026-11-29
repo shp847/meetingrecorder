@@ -28,6 +28,22 @@ public sealed class MeetingRecoverySourceInspectorTests : IDisposable
     }
 
     [Fact]
+    public void ReadableMergedAudioCanRecoverWhenRawChunksAreMissing()
+    {
+        Directory.CreateDirectory(_root);
+        var merged = Path.Combine(_root, "merged.wav");
+        using (var writer = new WaveFileWriter(merged, new WaveFormat(16000, 16, 1))) writer.Write(new byte[320], 0, 320);
+        var started = DateTimeOffset.UtcNow;
+        var manifest = new MeetingSessionManifest { State = SessionState.Failed, MergedAudioPath = merged,
+            StartedAtUtc = started, EndedAtUtc = started.AddMilliseconds(10),
+            RawChunkPaths = [Path.Combine(_root, "missing.wav")] };
+        Assert.Equal(MeetingRecommendationAvailability.Available, MeetingRecoverySourceInspector.Inspect(null, manifest));
+        Assert.Equal(new[] { merged }, MeetingRecoverySourceInspector.GetProcessorSourcePaths(null, manifest));
+        Assert.Equal(MeetingRecommendationAvailability.Missing,
+            MeetingRecoverySourceInspector.Inspect(null, manifest with { EndedAtUtc = started.AddMinutes(10) }));
+    }
+
+    [Fact]
     public void InvalidWaveAndOutsideFolderAreNotPresentedAsSafe()
     {
         Directory.CreateDirectory(_root);

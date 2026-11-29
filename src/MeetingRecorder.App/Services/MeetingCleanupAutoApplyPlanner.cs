@@ -61,6 +61,7 @@ internal static class MeetingCleanupAutoApplyPlanner
         Func<MeetingCleanupRecommendation, bool> isScheduled)
     {
         ArgumentNullException.ThrowIfNull(isScheduled);
+        ledger.ReconsiderLegacyTranscriptRecovery(recommendations.Where(isScheduled));
         return recommendations
             .Where(recommendation => recommendation.Action != MeetingCleanupAction.GenerateSummary)
             .Where(isScheduled)
@@ -73,7 +74,8 @@ internal static class MeetingCleanupAutoApplyPlanner
         MeetingCleanupWorkLedgerService ledger,
         Func<MeetingCleanupRecommendation, bool> isScheduled,
         Func<MeetingCleanupRecommendation, bool> isSummaryBlocked,
-        IReadOnlySet<string>? activeManifestPaths = null)
+        IReadOnlySet<string>? activeManifestPaths = null,
+        Func<CleanupWorkLedgerEntry?, MeetingCleanupRecommendation?, bool>? hasActionableDecision = null)
     {
         ArgumentNullException.ThrowIfNull(isScheduled);
         ArgumentNullException.ThrowIfNull(isSummaryBlocked);
@@ -106,21 +108,22 @@ internal static class MeetingCleanupAutoApplyPlanner
             MeetingCleanupWorkLedgerService.IsRetryableSafeWork(entry) &&
             recommendationsByFingerprint.TryGetValue(entry.Fingerprint, out var recommendation) &&
             isScheduled(recommendation);
-        var retryableFailed = ledgerEntries.Count(entry => entry.State == CleanupWorkState.Failed && CanRetry(entry));
+        var retryableFailed = ledgerEntries.Count(entry => entry.State == CleanupWorkState.Failed && CanRetry(entry) &&
+            entry.AutomaticRetryCount < 3 && MeetingCleanupWorkLedgerService.IsTransientFailure(entry.Detail));
         const int providerBlocked = 0;
         var deferred = pendingSafeFixes.Count(recommendation =>
             !isScheduled(recommendation) &&
             !isSummaryBlocked(recommendation));
         var attentionItems = ledgerEntries
-            .Where(entry => entry.State == CleanupWorkState.ManualReview ||
-                entry.State == CleanupWorkState.Failed &&
-                !(CanRetry(entry) && entry.AutomaticRetryCount < 3 && MeetingCleanupWorkLedgerService.IsTransientFailure(entry.Detail)))
+            .Where(entry => entry.State is CleanupWorkState.ManualReview or CleanupWorkState.Failed)
+            .Where(entry => hasActionableDecision?.Invoke(entry, recommendationsByFingerprint.GetValueOrDefault(entry.Fingerprint)) == true)
             .Select(entry => new CleanupAttentionItem(entry.Fingerprint, entry, recommendationsByFingerprint.GetValueOrDefault(entry.Fingerprint)))
             .ToList();
         attentionItems.AddRange(recommendations
             .Where(recommendation => recommendation.Action != MeetingCleanupAction.GenerateSummary &&
                 !entriesByFingerprint.ContainsKey(recommendation.Fingerprint) &&
-                CleanupReviewProjection.Resolve(recommendation, null, isScheduled(recommendation)).NeedsAttention)
+                CleanupReviewProjection.Resolve(recommendation, null, isScheduled(recommendation),
+                    hasActionableDecision?.Invoke(null, recommendation) == true).NeedsAttention)
             .Select(recommendation => new CleanupAttentionItem(recommendation.Fingerprint, null, recommendation)));
 
         return new CleanupSchedulerStatus(

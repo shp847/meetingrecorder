@@ -276,7 +276,15 @@ Each session has a dedicated work folder:
 
 The processing folder carries fixed stage snapshots for repaired retries: `transcription.snapshot.json` whenever transcription finishes successfully, and `summary.snapshot.json` when summary generation succeeds. Repaired retries can continue from saved transcript text even when a later optional diarization or summarization step crashes the worker.
 
-After a session publishes successfully, the retained audio path is the published recording. The `raw` folder and redundant bulky `processing` cache are best-effort cleanup targets on successful publish and on later startup maintenance once the matching published recording exists; published recordings, transcripts, repair snapshots, and manifest metadata remain the durable outputs.
+After a complete session publishes successfully, the retained audio path is the published recording. The `raw` folder and redundant bulky `processing` cache are best-effort cleanup targets once the matching published recording exists. Partial and protected recovery sessions are excluded so their original sources and staged evidence remain available.
+
+### Actionable recovery
+
+The meeting list and Needs attention view promote only a concrete user decision. Failed or unavailable sources without such a decision remain quiet in the meeting and searchable cleanup history. Recovery runs through the existing low-priority scheduler and makes verified copies before changing published outputs. New transcript snapshots bind the session and source hash; older likely matches remain explicitly unverified. Staged Markdown and JSON are retained and published without discarding edit metadata.
+
+Partial recovery validates each local audio portion independently, retains track identity, and records unknown offsets rather than inferring them from neighboring files. It stages transcript artifacts and portion copies with hashes and promotes the ready marker last. Existing targets are never overwritten; the transaction can resume if already-promoted files still match. Incomplete results keep coverage and gap metadata in the manifest and JSON and show the recovery note in the meeting and Markdown.
+
+Cloud recovery checks Windows cloud-placeholder metadata and network cost before reading. A bounded local cache holds verified copies (128 MiB per file, 1 GiB total, with a 1 GiB free-space reserve); each idle cycle stages at most one file and stops when the network is metered or unknown. It never substitutes a cached file whose source observation or content hash has changed. Interrupted merge recovery requires a receipt, matching archived copies, and a missing survivor; a valid survivor, manual archive receipt, changed evidence, or ambiguous lineage prevents restoration.
 
 `manifest.json` is the durable source of truth for:
 

@@ -24,12 +24,37 @@ public static class MeetingRecoverySourceInspector
         }
     }
 
-    public static MeetingRecommendationAvailability Inspect(string? publishedAudioPath, MeetingSessionManifest? manifest)
+    internal static bool HasNoReparseAncestors(string path, string root)
+    {
+        try
+        {
+            var fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
+            var prefix = Path.EndsInDirectorySeparator(fullRoot) ? fullRoot : fullRoot + Path.DirectorySeparatorChar;
+            var current = Path.GetDirectoryName(Path.GetFullPath(path));
+            while (current is not null && !string.Equals(current, fullRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                if (!current.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ||
+                    (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return false;
+                current = Path.GetDirectoryName(current);
+            }
+            return current is not null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    public static MeetingRecommendationAvailability Inspect(string? publishedAudioPath, MeetingSessionManifest? manifest, string? sessionRoot = null)
     {
         if (manifest?.ImportedSourceAudio is not null)
             return MeetingRecommendationAvailability.Unknown; // Imported work requires its staged receipt to be verified.
 
-        return InspectPaths(GetProcessorSourcePaths(publishedAudioPath, manifest), manifest?.RawChunkPaths.Count > 0);
+        var result = InspectPaths(GetProcessorSourcePaths(publishedAudioPath, manifest), manifest?.RawChunkPaths.Count > 0);
+        if (result != MeetingRecommendationAvailability.Available && manifest is { State: SessionState.Failed } &&
+            !string.IsNullOrWhiteSpace(sessionRoot) && PartialAudioRecoveryPlanner.Scan(manifest, sessionRoot).HasPartialAudio)
+            return MeetingRecommendationAvailability.Partial;
+        return result;
     }
 
     public static MeetingRecommendationAvailability InspectPaths(string?[] paths, bool enforceMergeLimit = false)
@@ -72,11 +97,39 @@ public static class MeetingRecoverySourceInspector
         }
     }
 
-    public static string?[] GetProcessorSourcePaths(string? publishedAudioPath, MeetingSessionManifest? manifest) =>
-        manifest is null
-            ? new[] { publishedAudioPath }
-            : manifest.RawChunkPaths.Count > 0 || manifest.MicrophoneCaptureSegments.Count > 0
-                ? manifest.RawChunkPaths.Concat(manifest.MicrophoneChunkPaths)
-                    .Concat(manifest.MicrophoneCaptureSegments.SelectMany(segment => segment.ChunkPaths)).Cast<string?>().ToArray()
-                : new[] { manifest.MergedAudioPath };
+    public static string?[] GetProcessorSourcePaths(string? publishedAudioPath, MeetingSessionManifest? manifest)
+    {
+        if (manifest is null) return [publishedAudioPath];
+        manifest = new CloudRecoveryCopyCache().ResolveInputs(manifest);
+        if (manifest.RawChunkPaths.Count == 0 && manifest.MicrophoneCaptureSegments.Count == 0)
+            return [manifest.MergedAudioPath];
+
+        var chunks = manifest.RawChunkPaths.Concat(manifest.MicrophoneChunkPaths)
+            .Concat(manifest.MicrophoneCaptureSegments.SelectMany(segment => segment.ChunkPaths)).Cast<string?>().ToArray();
+        // A prior merge belongs to this manifest. Only use it for protected recovery,
+        // and never substitute it merely because a cloud file is temporarily offline.
+        if ((manifest.State == SessionState.Failed || manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true) &&
+            InspectPaths(chunks, enforceMergeLimit: true) is MeetingRecommendationAvailability.Missing or MeetingRecommendationAvailability.Invalid &&
+            IsPlausiblyCompleteMerge(manifest))
+            return [manifest.MergedAudioPath];
+        return chunks;
+    }
+
+    private static bool IsPlausiblyCompleteMerge(MeetingSessionManifest manifest)
+    {
+        if (manifest.StartedAtUtc == default || manifest.EndedAtUtc is not { } end || end <= manifest.StartedAtUtc ||
+            InspectPaths([manifest.MergedAudioPath]) != MeetingRecommendationAvailability.Available)
+            return false;
+        try
+        {
+            using var wave = new WaveFileReader(manifest.MergedAudioPath!);
+            var expected = end - manifest.StartedAtUtc;
+            var tolerance = TimeSpan.FromSeconds(Math.Max(2, expected.TotalSeconds * 0.1));
+            return (wave.TotalTime - expected).Duration() <= tolerance;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or FormatException)
+        {
+            return false;
+        }
+    }
 }

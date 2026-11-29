@@ -6,6 +6,18 @@ namespace MeetingRecorder.Core.Tests;
 
 public sealed class MeetingCleanupWorkLedgerServiceTests : IDisposable
 {
+    [Fact]
+    public void StagedPartialRecoveryRetriesAreVerifiedBoundedAndRevisionChecked()
+    {
+        var ledger = CreateLedger();
+        ledger.Record("partial", CleanupWorkState.Failed, "manifest", "temporary failure",
+            MeetingCleanupAction.RegenerateTranscript, recoveryVerified: true);
+        var entry = Assert.Single(ledger.GetEntries());
+        Assert.False(ledger.TryReserveStagedPartialRecovery("partial", entry.UpdatedAtUtc, entry.UpdatedAtUtc.AddSeconds(30)));
+        Assert.False(ledger.TryReserveStagedPartialRecovery("partial", entry.UpdatedAtUtc.AddTicks(1), entry.UpdatedAtUtc.AddMinutes(2)));
+        Assert.True(ledger.TryReserveStagedPartialRecovery("partial", entry.UpdatedAtUtc, entry.UpdatedAtUtc.AddMinutes(2)));
+        Assert.Equal(1, Assert.Single(ledger.GetEntries()).AutomaticRetryCount);
+    }
     private readonly string _root = Path.Combine(Path.GetTempPath(), "MeetingRecorder.Tests", Guid.NewGuid().ToString("N"));
 
     [Fact]

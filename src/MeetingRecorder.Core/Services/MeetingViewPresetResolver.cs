@@ -144,9 +144,7 @@ public sealed class MeetingViewPresetResolver
 
     private static bool IsAttention(MeetingViewPresetItem item)
     {
-        return item.WorkState is
-            MeetingViewWorkState.Failed or
-            MeetingViewWorkState.Blocked;
+        return item.HasActionableRecommendation;
     }
 
     private static bool MatchesSearch(MeetingViewPresetItem item, string? searchText)

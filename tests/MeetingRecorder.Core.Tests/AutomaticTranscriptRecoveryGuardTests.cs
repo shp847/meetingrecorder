@@ -10,6 +10,32 @@ public sealed class AutomaticTranscriptRecoveryGuardTests : IDisposable
     private readonly string _root = Path.Combine(Path.GetTempPath(), "MeetingRecorder.Tests", Guid.NewGuid().ToString("N"));
 
     [Fact]
+    public void PartialRecordingProtectsOnlyAvailablePartsAndThePriorManifest()
+    {
+        var session = Path.Combine(_root, "work", "session");
+        Directory.CreateDirectory(session);
+        var source = Path.Combine(session, "part.wav");
+        using (var writer = new WaveFileWriter(source, new WaveFormat(16000, 16, 1))) writer.Write(new byte[32000], 0, 32000);
+        var manifestPath = Path.Combine(session, "manifest.json");
+        File.WriteAllText(manifestPath, "failure evidence");
+        var started = DateTimeOffset.UtcNow;
+        var manifest = new MeetingSessionManifest { SessionId = "session", DetectedTitle = "Test", Platform = MeetingPlatform.Teams,
+            State = SessionState.Failed, StartedAtUtc = started, EndedAtUtc = started.AddSeconds(2),
+            RawChunkPaths = [source, Path.Combine(session, "missing.wav")],
+            TranscriptionStatus = new ProcessingStageStatus("transcription", StageExecutionState.Failed, started, "failed") };
+        var stem = new ArtifactPathBuilder().BuildFileStem(manifest.Platform, started, manifest.DetectedTitle);
+        var meeting = new MeetingOutputRecord(stem, "Test", started, manifest.Platform, null, null, null, null, null,
+            manifestPath, SessionState.Failed, [], false, null, RecoverySource: MeetingRecommendationAvailability.Partial,
+            TranscriptionStage: StageExecutionState.Failed, RecoveryInputsWithinConfiguredFolders: true);
+        Assert.Equal(MeetingRecommendationAvailability.Partial, MeetingRecoverySourceInspector.Inspect(null, manifest, session));
+        var inputs = AutomaticTranscriptRecoveryGuard.GetProtectedInputs(meeting, manifest,
+            Path.Combine(_root, "audio"), Path.Combine(_root, "transcripts"), Path.Combine(_root, "work"));
+        Assert.Contains(source, inputs);
+        Assert.Contains(manifestPath, inputs);
+        Assert.DoesNotContain(Path.Combine(session, "missing.wav"), inputs);
+    }
+
+    [Fact]
     public void MissingTranscript_RequiresReadableSource_AndProtectsPriorManifest()
     {
         var audioRoot = Path.Combine(_root, "audio");

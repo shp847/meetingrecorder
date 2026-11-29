@@ -684,39 +684,31 @@ internal static class WpfRenderHarness
                         typeof(MainWindow).GetMethod("UpdateMeetingCleanupRecommendationsEditor", fields)!.Invoke(window, [null]);
                         RequireElement<Button>(window, "MeetingsToolsButton").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                         var attention = RequireElement<DataGrid>(window, "MeetingAttentionDataGrid");
-                        if (attention.Items.Count != 2 || !RequireElement<Button>(window, "MeetingsToolsButton").Content.ToString()!.StartsWith("2 ", StringComparison.Ordinal))
-                            throw new InvalidOperationException("Attention count must match the linked and unlinked entries, regardless of meeting selection.");
-                        var attentionSearch = RequireElement<TextBox>(window, "MeetingAttentionSearchTextBox");
-                        attentionSearch.Text = "unlinked";
-                        if (attention.Items.Count != 1 || !RequireElement<TextBlock>(window, "MeetingAttentionStatusTextBlock").Text.Contains("1 of 2", StringComparison.Ordinal))
-                            throw new InvalidOperationException("Attention search must disclose both the filtered and total counts.");
-                        attentionSearch.Clear();
-                        if (attention.Items.Count != 2) throw new InvalidOperationException("Clearing attention search must restore all counted items.");
+                        if (attention.Items.Count != 0 || RequireElement<Button>(window, "MeetingsToolsButton").Content.ToString()!.Contains("need attention", StringComparison.Ordinal))
+                            throw new InvalidOperationException("Historical failures without an action must not count as user decisions.");
                         window.UpdateLayout();
                         FlushDispatcher(window.Dispatcher, DispatcherPriority.Render);
                         SaveScreenshot(window, Path.Combine(rootDirectory, "attention-before.png"), rasterScale);
-                        var orphan = attention.Items.Cast<object>().Single(item =>
+                        var history = RequireElement<DataGrid>(window, "AcknowledgedAttentionDataGrid");
+                        if (history.Items.Count != 2) throw new InvalidOperationException("Unresolved history must remain available without acknowledgment.");
+                        var historySearch = RequireElement<TextBox>(window, "MeetingHistorySearchTextBox");
+                        historySearch.Text = "Unknown outcome";
+                        if (history.Items.Count != 1) throw new InvalidOperationException("History search must find the saved detail.");
+                        var orphan = history.Items.Cast<object>().Single(item =>
                             (string?)item.GetType().GetProperty("Meeting")!.GetValue(item) == "Unlinked record");
-                        attention.SelectedItem = orphan;
-                        if (!RequireElement<TextBlock>(window, "MeetingAttentionActionStatusTextBlock").Text.Contains("Recorded detail: Unknown outcome", StringComparison.Ordinal))
-                            throw new InvalidOperationException("The selected unlinked record must expose its recorded details.");
-                        var acknowledge = RequireElement<Button>(window, "AcknowledgeMeetingAttentionButton");
-                        if (!acknowledge.IsEnabled) throw new InvalidOperationException("An unlinked unknown item must be acknowledgeable.");
-                        acknowledge.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                        if (attention.Items.Count != 1 || ledger.GetEntries().Single(entry => entry.Fingerprint == "unlinked").State != CleanupWorkState.AcknowledgedUnknown ||
-                            RequireElement<DataGrid>(window, "AcknowledgedAttentionDataGrid").Items.Count != 1)
-                            throw new InvalidOperationException("Acknowledgment must remove the attention item while preserving unknown history.");
-                        var acknowledged = RequireElement<DataGrid>(window, "AcknowledgedAttentionDataGrid");
-                        acknowledged.SelectedItem = acknowledged.Items[0];
+                        history.SelectedItem = orphan;
                         if (!RequireElement<TextBlock>(window, "AcknowledgedAttentionDetailsTextBlock").Text.Contains("Recorded detail: Unknown outcome", StringComparison.Ordinal))
-                            throw new InvalidOperationException("Acknowledged history must still expose the recorded details.");
+                            throw new InvalidOperationException("History must expose the recorded details.");
+                        historySearch.Clear();
+                        if (history.Items.Count != 2 || ledger.GetEntries().Single(entry => entry.Fingerprint == "unlinked").State != CleanupWorkState.ManualReview)
+                            throw new InvalidOperationException("Searching history must not change the underlying outcome.");
                         RequireElement<Expander>(window, "MeetingsOtherActivityExpander").IsExpanded = true;
                         var review = RequireElement<Expander>(window, "LegacyMeetingCleanupReviewExpander");
                         review.IsExpanded = true;
                         review.BringIntoView();
                         var grid = RequireElement<DataGrid>(window, "MeetingCleanupRecommendationsDataGrid");
                         var showAll = RequireElement<CheckBox>(window, "ShowAllCleanupSuggestionsCheckBox");
-                        if (grid.Items.Count != 1) throw new InvalidOperationException("Review must initially show only failed work.");
+                        if (grid.Items.Count != 0) throw new InvalidOperationException("Optional and unavailable work must not be presented as decisions.");
                         showAll.IsChecked = true;
                         if (grid.Items.Count != 3) throw new InvalidOperationException("Show all must include automatic and optional work.");
                         showAll.IsChecked = false;

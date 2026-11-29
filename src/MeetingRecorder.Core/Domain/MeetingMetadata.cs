@@ -46,7 +46,9 @@ public sealed record MeetingProcessingOverrides(
     bool SkipSpeakerLabeling = false,
     bool ForceTranscription = false,
     bool ForceSpeakerLabeling = false,
-    bool ProtectExistingPublishedArtifacts = false);
+    bool ProtectExistingPublishedArtifacts = false,
+    bool ReusePriorTranscriptForRecovery = false,
+    bool RecoverPartialAudio = false);
 
 public enum DiarizationAttributionMode
 {

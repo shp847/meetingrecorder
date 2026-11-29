@@ -709,8 +709,8 @@ public sealed class MainWindowInteractionLogicTests
         var headerState = MainWindowInteractionLogic.BuildProcessingQueueHeaderState(snapshot, persistedBacklog, now);
 
         Assert.True(headerState.IsVisible);
-        Assert.Equal("STATUS NEEDS REFRESH 2", headerState.Label);
-        Assert.Contains("Refresh status", headerState.Detail, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("CHECKING STATUS 2", headerState.Label);
+        Assert.Contains("being checked", headerState.Detail, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -874,9 +874,9 @@ public sealed class MainWindowInteractionLogicTests
             now);
 
         Assert.True(stripState.IsVisible);
-        Assert.Contains("STATUS NEEDS REFRESH", stripState.Line1);
+        Assert.Contains("CHECKING STATUS", stripState.Line1);
         Assert.Contains("3 remaining", stripState.Line1);
-        Assert.Contains("Refresh status", stripState.Line2, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("being checked", stripState.Line2, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("ETA unavailable", stripState.Line3);
         Assert.Equal("Loading cleanup suggestions in the background.", stripState.SecondaryText);
     }

@@ -19,14 +19,14 @@ The app now uses a task-first shell with two main destinations in one visible se
 
 - `Home` for the recording console: editable title, client/project, and key-attendee metadata, a live recording timer, the live audio graph, start/stop controls, quick microphone/auto-detect settings, and a compact capture-status well for the active loopback path
 - `Meetings` for the recent-and-published meetings library, cleanup review, and bulk-safe work queue; single-meeting reading and maintenance open in a separate detail window via double-click or `Open Details`
-- backlog processing now surfaces through a compact mono queue chip and a denser `Meetings` strip. It reports `Processing`, `Paused`, `Needs setup`, `Needs decision`, `Failed`, or `Status needs refresh`; stale or persisted-only rows never claim idle, completion, or an ETA. The strip shows only friendly stage copy, elapsed time, and measured ETAs—worker details remain in Advanced/Help—and a failed item offers a safe review route instead of running recovery implicitly.
+- Background activity appears in a compact queue chip and the Meetings activity panel. Stale status is checked in the background; the app does not ask you to refresh an old failure. Needs attention is reserved for a useful decision such as setting up the local transcription model.
 - `Meetings` exposes a single persistent `Process This ASAP...` lane for one queued or in-progress meeting at a time. You can mark it to run next, optionally bypass the normal `Light` live-recording pause for that one run, then clear or replace the request from detail or the context menu. The same request stays active through transcript, publication, and eligible speaker-labeling work, with plain `ASAP: transcript`, `ASAP: publishing`, or `ASAP: speaker labels remain` status. It never stops active capture or preempts transcription; with no recording active, only the app-owned speaker-labeling pass can be restarted safely. `Clear ASAP` only releases future priority and never cancels current work.
 - When backlog exists, the Meetings processing strip exposes `Rush Backlog...` to defer speaker labels for this backlog or for future meetings too. It never interrupts recording or transcription; it can only restart the active app-owned speaker-labeling stage when capture is idle, while retaining safe transcript output for publication.
 Capability setup is still first-class, but it now lives inside `Settings > Setup` instead of the primary navigation.
 
 `Key attendees` is intentionally stored separately from the full raw attendee list. That keeps it useful as a searchable, user-curated field in `Meetings`, while Outlook and Teams enrichment can still upgrade short partial names to fuller matches when better attendee names are discovered.
 
-Startup now prioritizes an interactive `Home` shell first, keeps the heavy Meetings enrichment off the launch-critical path, and waits to queue the full Meetings analysis until you actually open `Meetings`.
+Startup prioritizes an interactive `Home` shell while preparing the Meetings library in the background.
 When an auto-started meeting ends, attendee enrichment now happens in the background processing queue instead of blocking the foreground stop action.
 
 Maintenance and support actions live in the header instead of the main navigation:
@@ -49,6 +49,11 @@ Maintenance and support actions live in the header instead of the main navigatio
 - Groups the Meetings context menu by `Open`, `Fix`, `Organize`, `Processing`, and `Danger Zone`. Multi-meeting actions stay under `Selected meetings`, show eligible/selected counts and the first block reason, keep archive recoverable, and reserve typed confirmation for permanent delete.
 - Meeting details opens on a readable transcript. Select a speaker label to rename that identified speaker throughout the meeting; select a passage to correct its speaker or split it at a text boundary. Split passages retain their source timing, so they do not claim word-level timestamps. Meeting tools contains speaker evidence, suggestions, merge, Organize & Fix, archive, and the Danger Zone. Background refresh preserves open edits and asks you to finish them before loading changed data.
 - Automatic protected cleanup uses verified recovery copies and current input checks. The legacy startup repair no longer changes published meetings outside that workflow.
+- Missing or damaged source audio is reported in the affected meeting instead of adding an unactionable item to Needs attention. Earlier cleanup outcomes remain available in searchable history.
+- Recovery can reuse earlier staged transcripts or a sufficiently complete merged recording. When the original source cannot be verified, the recovered transcript says so; existing transcript files and edits are never replaced by automatic recovery.
+- If only portions of a recording are usable, the app publishes an incomplete transcript, describes missing portions, and keeps system-audio and microphone portions separate. Times marked with `+` are relative to that portion. Open the recovered audio portions from the meeting details.
+- Promising cloud recovery files are copied only on a confirmed unmetered connection. Recovery stages at most one file per cycle, limits each file to 128 MiB and the local recovery cache to 1 GiB, and reserves 1 GiB of free space. Metered or unknown connections wait. Copies are verified and originals remain in place.
+- Interrupted merges are restored only when receipts and verified archived copies establish that source meetings were lost. Intentional archives, healthy merged results, and ambiguous historical records remain untouched.
 - Repaired published meetings now derive their displayed duration from the repaired merged artifact payload when that payload no longer matches the original work-manifest timing for the reused stem
 - Can ingest dropped audio files such as phone voice memos and queue them for automatic transcription
 - Can download or import Whisper models from inside the app
@@ -100,7 +105,7 @@ Meeting Recorder supports two storage modes:
   - published outputs default to `Documents\Meetings\Recordings` and `Documents\Meetings\Transcripts`
   - config, logs, work artifacts, and models stay outside the installed app files
   - current managed runtime data lives under `%LOCALAPPDATA%\MeetingRecorder`
-  - after a meeting publishes successfully, the app keeps the published recording as the retained audio copy, prunes no-longer-needed raw capture chunks, and deletes redundant bulky work-cache processing files when a matching published recording exists; startup also sweeps older published sessions that still retained those artifacts under `%LOCALAPPDATA%\MeetingRecorder\work`
+  - after a complete meeting publishes successfully, the app can prune redundant raw and processing files when a matching published recording exists. Incomplete and protected recovery sessions retain their source files and work artifacts.
 
 For newer managed installs, the app can also migrate prior portable data forward on first launch when appropriate, so an install update does not appear to lose earlier recordings or transcripts.
 

@@ -11,8 +11,11 @@ internal static class PublishedSpeakerLabelInputResolver
     {
         try
         {
+            if (meeting.IsPartialRecovery || manifest.PartialAudioRecovery is not null) return false;
             if (string.IsNullOrWhiteSpace(meeting.AudioPath) || string.IsNullOrWhiteSpace(meeting.MarkdownPath) ||
                 string.IsNullOrWhiteSpace(meeting.JsonPath) || string.IsNullOrWhiteSpace(meeting.ReadyMarkerPath)) return false;
+            if (new[] { meeting.AudioPath, meeting.MarkdownPath, meeting.JsonPath, meeting.ReadyMarkerPath }
+                .Any(CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline)) return false;
             var paths = new ArtifactPathBuilder();
             var title = string.IsNullOrWhiteSpace(manifest.DetectedTitle) ? manifest.SessionId : manifest.DetectedTitle;
             var stem = manifest.ImportedSourceAudio is null

@@ -9,6 +9,28 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class SessionProcessingInputResolverTests
 {
     [Fact]
+    public async Task ProtectedRecoveryUsesReadableSessionMergeWhenChunksAreMissing()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorder.Tests", Guid.NewGuid().ToString("N"));
+        var processing = Path.Combine(root, "processing");
+        Directory.CreateDirectory(processing);
+        try
+        {
+            var merged = Path.Combine(processing, "merged.wav");
+            using (var writer = new WaveFileWriter(merged, new WaveFormat(16000, 16, 1))) writer.Write(new byte[320], 0, 320);
+            var started = DateTimeOffset.UtcNow;
+            var manifest = new MeetingSessionManifest { MergedAudioPath = merged,
+                StartedAtUtc = started, EndedAtUtc = started.AddMilliseconds(10),
+                RawChunkPaths = [Path.Combine(root, "missing.wav")],
+                ProcessingOverrides = new MeetingProcessingOverrides(null, null) { ProtectExistingPublishedArtifacts = true } };
+            var result = await new SessionProcessingInputResolver().ResolveAsync(manifest, Path.Combine(root, "manifest.json"),
+                Path.Combine(processing, "recovery"), "meeting", new WaveChunkMerger());
+            Assert.Equal(merged, result.AudioPath);
+        }
+        finally { DeleteDirectory(root); }
+    }
+
+    [Fact]
     public async Task ResolveAsync_Uses_Only_The_Verified_AppOwned_Import_Copy()
     {
         var context = await CreateImportedContextAsync();

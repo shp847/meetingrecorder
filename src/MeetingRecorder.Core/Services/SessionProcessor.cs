@@ -5,6 +5,8 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using NAudio.Wave;
 
 namespace MeetingRecorder.Core.Services;
 
@@ -140,6 +142,22 @@ public sealed class SessionProcessor
         var stem = manifest.ImportedSourceAudio is null
             ? PathBuilder.BuildFileStem(manifest.Platform, manifest.StartedAtUtc, title)
             : PathBuilder.BuildImportedFileStem(manifest.Platform, manifest.StartedAtUtc, title, manifest.SessionId);
+        if (protectExistingPublishedArtifacts && manifest.ProcessingOverrides?.RecoverPartialAudio == true)
+        {
+            try
+            {
+                return await PartialAudioRecoveryProcessor.ProcessAsync(manifest, manifestPath, stem, config, ManifestStore,
+                    TranscriptionProvider, TranscriptRenderer, PublishService, cancellationToken);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                await ManifestStore.SaveAsync(manifest with { State = SessionState.Failed,
+                    ErrorSummary = exception.Message,
+                    TranscriptionStatus = new ProcessingStageStatus("transcription", StageExecutionState.Failed, DateTimeOffset.UtcNow, exception.Message) },
+                    manifestPath, CancellationToken.None);
+                throw;
+            }
+        }
         SessionProcessingInput input;
         string sourceAudioPath;
         ExternalAudioImportJob? activeImportJob = null;
@@ -180,13 +198,32 @@ public sealed class SessionProcessor
             throw;
         }
 
+        if (protectExistingPublishedArtifacts && manifest.ProcessingOverrides?.ReusePriorTranscriptForRecovery == true)
+        {
+            var staged = await PriorStagedTranscript.FindAsync(sessionRoot, stem, manifest.SessionId, sourceAudioPath, cancellationToken);
+            if (staged is not null)
+                return await PublishPriorStagedTranscriptAsync(staged, manifest, manifestPath, processingRoot, stem,
+                    sourceAudioPath, config, cancellationToken);
+        }
+
         var transcriptionSnapshotPath = BuildTranscriptionSnapshotPath(processingRoot, stem);
         var forceTranscription = manifest.ProcessingOverrides?.ForceTranscription == true;
-        var persistedTranscription = forceTranscription
+        var currentSnapshot = forceTranscription
             ? null
-            : await TryLoadPersistedTranscriptionAsync(
-                transcriptionSnapshotPath,
-                cancellationToken);
+            : await TryLoadRecoverySnapshotAsync(transcriptionSnapshotPath, manifest.SessionId, sourceAudioPath, cancellationToken, sessionRoot);
+        var persistedTranscription = currentSnapshot?.Result;
+        var recoveredUnverifiedTranscript = false;
+        if (currentSnapshot is not null) recoveredUnverifiedTranscript = !currentSnapshot.Value.SourceVerified;
+        if (protectExistingPublishedArtifacts && manifest.ProcessingOverrides?.ReusePriorTranscriptForRecovery == true)
+        {
+            var previousSnapshot = BuildTranscriptionSnapshotPath(Path.Combine(sessionRoot, "processing"), stem);
+            var recovered = await TryLoadRecoverySnapshotAsync(previousSnapshot, manifest.SessionId, sourceAudioPath, cancellationToken, sessionRoot);
+            if (recovered is not null)
+            {
+                persistedTranscription = recovered.Value.Result;
+                recoveredUnverifiedTranscript = !recovered.Value.SourceVerified;
+            }
+        }
 
         var initialTranscriptionStatus = persistedTranscription is null
             ? new ProcessingStageStatus("transcription", StageExecutionState.Queued, DateTimeOffset.UtcNow, null)
@@ -220,7 +257,18 @@ public sealed class SessionProcessor
         manifest = manifest with
         {
             State = SessionState.Processing,
-            MergedAudioPath = sourceAudioPath,
+            MergedAudioPath = MeetingRecoverySourceInspector.InputsWithinRoots([sourceAudioPath], [CloudRecoveryCopyCache.GetDefaultRoot()])
+                ? manifest.MergedAudioPath : sourceAudioPath,
+            ProcessingOverrides = persistedTranscription is not null && protectExistingPublishedArtifacts
+                ? manifest.ProcessingOverrides! with { ForceTranscription = false, ReusePriorTranscriptForRecovery = false }
+                : manifest.ProcessingOverrides,
+            TranscriptRecoveryNote = (recoveredUnverifiedTranscript, input.IsRecoveredMerge) switch
+            {
+                (true, true) => "This transcript and merged audio were recovered from earlier work; their source and completeness could not be verified.",
+                (true, false) => "This transcript was recovered from earlier work; its original recording could not be verified.",
+                (false, true) => "This transcript uses recovered merged audio; its completeness could not be verified.",
+                _ => null,
+            },
             TranscriptionStatus = initialTranscriptionStatus,
             DiarizationStatus = new ProcessingStageStatus("diarization", StageExecutionState.NotStarted, DateTimeOffset.UtcNow, null),
             SummarizationStatus = new ProcessingStageStatus("summarization", StageExecutionState.NotStarted, DateTimeOffset.UtcNow, null),
@@ -244,8 +292,12 @@ public sealed class SessionProcessor
 
             try
             {
+                var sourceHash = await ComputeAudioHashAsync(sourceAudioPath, cancellationToken);
                 transcription = await TranscriptionProvider.TranscribeAsync(sourceAudioPath, cancellationToken);
-                await SavePersistedTranscriptionSnapshotAsync(transcriptionSnapshotPath, transcription, cancellationToken);
+                if (!string.Equals(sourceHash, await ComputeAudioHashAsync(sourceAudioPath, cancellationToken), StringComparison.Ordinal))
+                    throw new IOException("The source audio changed during transcription.");
+                await SavePersistedTranscriptionSnapshotAsync(transcriptionSnapshotPath, transcription, cancellationToken,
+                    manifest.SessionId, sourceHash);
                 manifest = manifest with
                 {
                     ProcessingOverrides = ClearForceTranscriptionOverride(manifest.ProcessingOverrides),
@@ -1121,7 +1173,7 @@ public sealed class SessionProcessor
 
         try
         {
-            var snapshotJson = await File.ReadAllTextAsync(transcriptionSnapshotPath, cancellationToken);
+            var snapshotJson = await File.ReadAllTextAsync(transcriptionSnapshotPath, cancellationToken).ConfigureAwait(false);
             using var snapshotDocument = JsonDocument.Parse(snapshotJson);
             var root = snapshotDocument.RootElement;
             if (!root.TryGetProperty("segments", out var segmentsElement) || segmentsElement.ValueKind != JsonValueKind.Array)
@@ -1171,7 +1223,9 @@ public sealed class SessionProcessor
     internal static async Task SavePersistedTranscriptionSnapshotAsync(
         string transcriptionSnapshotPath,
         TranscriptionResult transcription,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string? sessionId = null,
+        string? sourceSha256 = null)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(transcriptionSnapshotPath)
             ?? throw new InvalidOperationException("The transcription snapshot path must include a directory."));
@@ -1182,9 +1236,83 @@ public sealed class SessionProcessor
             new PersistedTranscriptionSnapshot(
                 transcription.Segments.ToArray(),
                 transcription.Language,
-                transcription.Message),
+                transcription.Message,
+                sessionId,
+                sourceSha256),
             TranscriptionSnapshotSerializerOptions,
             cancellationToken);
+    }
+
+    private async Task<PublishedArtifactSet> PublishPriorStagedTranscriptAsync(PriorStagedTranscript.Candidate candidate,
+        MeetingSessionManifest manifest, string manifestPath, string processingRoot, string stem, string audioPath,
+        AppConfig config, CancellationToken cancellationToken)
+    {
+        const string note = "This transcript was recovered from earlier work; its original recording could not be verified.";
+        await using var markdownLock = new FileStream(candidate.MarkdownPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        await using var jsonLock = new FileStream(candidate.JsonPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        await using var audioLock = new FileStream(audioPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (!candidate.Fingerprint.IsCurrent()) throw new IOException("The staged transcript or source audio changed during recovery.");
+        var originalMarkdown = await File.ReadAllTextAsync(candidate.MarkdownPath, cancellationToken);
+        var heading = originalMarkdown.IndexOf("## Transcript", StringComparison.Ordinal);
+        if (heading < 0) throw new InvalidDataException("The staged transcript is unavailable.");
+        var stagedMarkdown = originalMarkdown.Insert(heading, $"> {note}{Environment.NewLine}{Environment.NewLine}");
+        var document = JsonNode.Parse(await File.ReadAllTextAsync(candidate.JsonPath, cancellationToken)) as JsonObject
+            ?? throw new InvalidDataException("The staged transcript is unavailable.");
+        document["transcriptRecoveryNote"] = note;
+        var markdownPath = Path.Combine(processingRoot, stem + ".md");
+        var jsonPath = Path.Combine(processingRoot, stem + ".json");
+        await File.WriteAllTextAsync(markdownPath, stagedMarkdown, Encoding.UTF8, cancellationToken);
+        await File.WriteAllTextAsync(jsonPath, document.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8, cancellationToken);
+        if (!candidate.Fingerprint.IsCurrent()) throw new IOException("The staged transcript or source audio changed during recovery.");
+        var published = await PublishService.PublishAsync(audioPath, markdownPath, jsonPath, config.AudioOutputDir,
+            config.TranscriptOutputDir, stem, cancellationToken, protectExisting: true);
+        var completed = manifest with { State = SessionState.Published, TranscriptRecoveryNote = note,
+            ProcessingOverrides = manifest.ProcessingOverrides! with { ForceTranscription = false, ReusePriorTranscriptForRecovery = false },
+            TranscriptionStatus = new ProcessingStageStatus("transcription", StageExecutionState.Succeeded, DateTimeOffset.UtcNow, note),
+            PublishStatus = new ProcessingStageStatus("publish", StageExecutionState.Succeeded, DateTimeOffset.UtcNow, "Earlier transcript recovered."),
+            ErrorSummary = null };
+        await ManifestStore.SaveAsync(completed, manifestPath, CancellationToken.None);
+        return published;
+    }
+
+    internal static async Task<(TranscriptionResult Result, bool SourceVerified)?> TryLoadRecoverySnapshotAsync(
+        string path, string sessionId, string audioPath, CancellationToken cancellationToken, string? trustedRoot = null)
+    {
+        try
+        {
+            if (!File.Exists(path) || (File.GetAttributes(path) & (FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0 ||
+                trustedRoot is not null && !MeetingRecoverySourceInspector.HasNoReparseAncestors(path, trustedRoot))
+                return null;
+            var fingerprint = StageArtifactFingerprint.Capture(path, audioPath);
+            using var document = JsonDocument.Parse(await File.ReadAllTextAsync(path, cancellationToken).ConfigureAwait(false));
+            var root = document.RootElement;
+            var snapshotSession = root.TryGetProperty("sessionId", out var session) && session.ValueKind == JsonValueKind.String
+                ? session.GetString() : null;
+            var sourceHash = root.TryGetProperty("sourceSha256", out var hash) && hash.ValueKind == JsonValueKind.String
+                ? hash.GetString() : null;
+            if (!string.IsNullOrWhiteSpace(snapshotSession) && !string.Equals(snapshotSession, sessionId, StringComparison.Ordinal))
+                return null;
+            if (!string.IsNullOrWhiteSpace(sourceHash) && !string.Equals(sourceHash, await ComputeAudioHashAsync(audioPath, cancellationToken).ConfigureAwait(false), StringComparison.OrdinalIgnoreCase))
+                return null;
+            var result = await TryLoadPersistedTranscriptionAsync(path, cancellationToken).ConfigureAwait(false);
+            using var audio = new AudioFileReader(audioPath);
+            if (result is null || result.Segments.Count == 0 || result.Segments.Any(segment =>
+                    segment.Start < TimeSpan.Zero || segment.End < segment.Start || segment.End > audio.TotalTime + TimeSpan.FromSeconds(2)) ||
+                !fingerprint.IsCurrent())
+                return null;
+            return (result, !string.IsNullOrWhiteSpace(snapshotSession) && !string.IsNullOrWhiteSpace(sourceHash));
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException or ArgumentException or FormatException)
+        {
+            return null;
+        }
+    }
+
+    private static async Task<string> ComputeAudioHashAsync(string path, CancellationToken cancellationToken)
+    {
+        await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+        return Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken).ConfigureAwait(false));
     }
 
     private static MeetingProcessingOverrides? ClearForceTranscriptionOverride(MeetingProcessingOverrides? overrides)
@@ -1406,4 +1534,6 @@ public sealed class SessionProcessor
 internal sealed record PersistedTranscriptionSnapshot(
     TranscriptSegment[] Segments,
     string Language,
-    string? Message);
+    string? Message,
+    string? SessionId = null,
+    string? SourceSha256 = null);

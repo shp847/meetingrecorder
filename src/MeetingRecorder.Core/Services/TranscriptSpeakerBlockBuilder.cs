@@ -41,6 +41,7 @@ internal static class TranscriptSpeakerBlockBuilder
             if (string.IsNullOrWhiteSpace(row.Text)) { Finish(); previous = null; continue; }
             var mayJoin = previous is not null && previous.AttributionState != EffectiveSegmentAttributionState.ReviewNeeded &&
                 row.AttributionState != EffectiveSegmentAttributionState.ReviewNeeded &&
+                string.Equals(previous.RecoveryPart, row.RecoveryPart, StringComparison.Ordinal) &&
                 !string.IsNullOrWhiteSpace(previous.EffectiveSpeakerKey) &&
                 string.Equals(previous.EffectiveSpeakerKey, row.EffectiveSpeakerKey, StringComparison.Ordinal);
             if (!mayJoin) Finish();

@@ -14,7 +14,7 @@ internal static class MeetingTranscriptDocumentReader
 
     public static MeetingTranscriptReaderResult Read(string? jsonPath, string? markdownPath)
     {
-        var hasJson = !string.IsNullOrWhiteSpace(jsonPath) && File.Exists(jsonPath);
+        var hasJson = !string.IsNullOrWhiteSpace(jsonPath) && File.Exists(jsonPath) && !CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(jsonPath);
         if (hasJson &&
             TryReadJsonTranscript(
                 jsonPath!,
@@ -41,7 +41,7 @@ internal static class MeetingTranscriptDocumentReader
                 invalidSplitCount);
         }
 
-        var hasMarkdown = !string.IsNullOrWhiteSpace(markdownPath) && File.Exists(markdownPath);
+        var hasMarkdown = !string.IsNullOrWhiteSpace(markdownPath) && File.Exists(markdownPath) && !CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(markdownPath);
         if (hasMarkdown && TryReadMarkdownTranscript(markdownPath!, out var markdownRows, out var markdownSegments))
         {
             return new MeetingTranscriptReaderResult(
@@ -139,6 +139,7 @@ internal static class MeetingTranscriptDocumentReader
         priorOverrideCount = 0;
         priorSplitCount = 0;
         invalidSplitCount = 0;
+        if (CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(jsonPath)) return false;
         try
         {
             var root = JsonNode.Parse(File.ReadAllText(jsonPath)) as JsonObject;
@@ -191,6 +192,8 @@ internal static class MeetingTranscriptDocumentReader
                     string.IsNullOrWhiteSpace(segmentId) ? null : segmentId.Trim())
                 {
                     SourceSpeakerLabel = string.IsNullOrWhiteSpace(sourceSpeakerLabel) ? null : sourceSpeakerLabel.Trim(),
+                    RecoveryPart = GetJsonString(segmentObject, "recoveryPart", "RecoveryPart"),
+                    RecoveryTimestampRelative = GetJsonBool(segmentObject, "recoveryTimestampRelative", "RecoveryTimestampRelative") ?? false,
                 });
             }
 
@@ -253,6 +256,7 @@ internal static class MeetingTranscriptDocumentReader
     private static bool TryReadMarkdownTranscriptSegments(string markdownPath, out IReadOnlyList<TranscriptSegment> segments)
     {
         segments = Array.Empty<TranscriptSegment>();
+        if (CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(markdownPath)) return false;
         try
         {
             var markdownSegments = new List<TranscriptSegment>();

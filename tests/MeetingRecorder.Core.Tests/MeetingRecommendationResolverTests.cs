@@ -18,6 +18,7 @@ public sealed class MeetingRecommendationResolverTests
         var result = _resolver.Resolve(input, Now);
         Assert.Equal(MeetingPrimaryRecommendationKind.Blocked, result.Kind);
         Assert.Contains(explanation, result.Reason, StringComparison.OrdinalIgnoreCase);
+        Assert.False(result.HasPrimaryAction);
     }
 
     private static readonly DateTimeOffset Now = new(2026, 9, 27, 15, 0, 0, TimeSpan.Zero);
@@ -35,10 +36,11 @@ public sealed class MeetingRecommendationResolverTests
     public void FailureInAnotherStage_IsNotDescribedAsFailedTranscription()
     {
         var input = Input(sessionState: SessionState.Failed, transcript: MeetingRecommendationAvailability.Missing)
-            with { TranscriptionStage = StageExecutionState.Succeeded };
+            with { TranscriptionStage = StageExecutionState.NotStarted };
         var result = _resolver.Resolve(input, Now);
         Assert.Equal(MeetingPrimaryRecommendationKind.Blocked, result.Kind);
         Assert.Equal("other-failed-stage", result.ReasonCode);
+        Assert.False(result.HasPrimaryAction);
     }
 
     [Fact]
@@ -52,8 +54,8 @@ public sealed class MeetingRecommendationResolverTests
             metadataPolishAvailable: true), Now);
 
         Assert.Equal(MeetingPrimaryRecommendationKind.RecoverTranscript, result.Kind);
-        Assert.Equal(MeetingRecommendationActionTarget.MeetingDetails, result.ActionTarget);
-        Assert.True(result.HasPrimaryAction);
+        Assert.Equal(MeetingRecommendationActionTarget.None, result.ActionTarget);
+        Assert.False(result.HasPrimaryAction);
     }
 
     [Theory]
@@ -88,7 +90,9 @@ public sealed class MeetingRecommendationResolverTests
             summaryRetryAvailable: true), Now);
 
         Assert.Equal(MeetingPrimaryRecommendationKind.Blocked, result.Kind);
-        Assert.Equal(MeetingRecommendationActionTarget.CheckAgain, result.ActionTarget);
+        Assert.Equal(MeetingRecommendationActionTarget.None, result.ActionTarget);
+        Assert.False(result.HasPrimaryAction);
+        Assert.Contains("unavailable", result.Reason, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("cleanup", result.Label, StringComparison.OrdinalIgnoreCase);
     }
 
