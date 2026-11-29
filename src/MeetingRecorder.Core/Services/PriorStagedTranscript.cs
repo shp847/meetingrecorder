@@ -10,16 +10,21 @@ internal static class PriorStagedTranscript
     internal sealed record Candidate(string MarkdownPath, string JsonPath, StageArtifactFingerprint Fingerprint);
 
     public static async Task<Candidate?> FindAsync(string sessionRoot, string stem, string sessionId, string? audioPath,
-        CancellationToken cancellationToken, TimeSpan? expectedDuration = null)
+        CancellationToken cancellationToken, TimeSpan? expectedDuration = null, CloudRecoveryCopyCache? cloudCache = null)
     {
         var processing = Path.Combine(sessionRoot, "processing");
         var markdown = Path.Combine(processing, stem + ".md");
         var json = Path.Combine(processing, stem + ".json");
+        markdown = cloudCache?.Resolve(sessionId, markdown) ?? markdown;
+        json = cloudCache?.Resolve(sessionId, json) ?? json;
+        var cacheRoot = cloudCache?.Root ?? CloudRecoveryCopyCache.GetDefaultRoot();
+        bool Trusted(string path) => MeetingRecoverySourceInspector.InputsWithinRoots([path], [sessionRoot])
+            ? MeetingRecoverySourceInspector.HasNoReparseAncestors(path, sessionRoot)
+            : MeetingRecoverySourceInspector.InputsWithinRoots([path], [cacheRoot]) && MeetingRecoverySourceInspector.HasNoReparseAncestors(path, cacheRoot);
         try
         {
             if (!File.Exists(markdown) || !File.Exists(json) ||
-                !MeetingRecoverySourceInspector.HasNoReparseAncestors(markdown, sessionRoot) ||
-                !MeetingRecoverySourceInspector.HasNoReparseAncestors(json, sessionRoot) ||
+                !Trusted(markdown) || !Trusted(json) ||
                 CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(markdown) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(json)) return null;
             const long maximumTranscriptBytes = 64L * 1024 * 1024;
             if (new FileInfo(markdown).Length > maximumTranscriptBytes || new FileInfo(json).Length > maximumTranscriptBytes) return null;

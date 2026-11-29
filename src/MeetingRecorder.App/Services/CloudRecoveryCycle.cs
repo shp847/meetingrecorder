@@ -21,7 +21,12 @@ internal sealed class CloudRecoveryCycle(SessionManifestStore store, CloudRecove
                 if (manifest.State != SessionState.Failed || manifest.ImportedSourceAudio is not null ||
                     manifest.TranscriptionStatus.State is not (StageExecutionState.Failed or StageExecutionState.Succeeded)) continue;
                 var sessionRoot = Path.GetDirectoryName(meeting.ManifestPath!)!;
-                var sources = manifest.RawChunkPaths.Concat(manifest.MicrophoneChunkPaths)
+                var previous = manifest.TranscriptionStatus.State == StageExecutionState.Succeeded
+                    ? new[] { Path.Combine(sessionRoot, "processing", meeting.Stem + ".md"),
+                        Path.Combine(sessionRoot, "processing", meeting.Stem + ".json"),
+                        Path.Combine(sessionRoot, "processing", "transcription.snapshot.json") }
+                    : Array.Empty<string>();
+                var sources = previous.Concat(manifest.RawChunkPaths).Concat(manifest.MicrophoneChunkPaths)
                     .Concat(manifest.MicrophoneCaptureSegments.SelectMany(segment => segment.ChunkPaths))
                     .Append(manifest.MergedAudioPath).Where(path => !string.IsNullOrWhiteSpace(path))
                     .Cast<string>().Distinct(StringComparer.OrdinalIgnoreCase);

@@ -426,6 +426,46 @@ public sealed class SessionProcessorTests
     }
 
     [Fact]
+    public async Task ProtectedPublicationResumesVerifiedFilesAndPreservesUserChanges()
+    {
+        var context = await CreateQueuedSessionWithExistingAudioAsync(skipSpeakerLabeling: true);
+        try
+        {
+            var original = await context.ManifestStore.LoadAsync(context.ManifestPath);
+            var manifest = original with { State = SessionState.Failed,
+                ProcessingOverrides = new MeetingProcessingOverrides(null, null, ProtectExistingPublishedArtifacts: true) };
+            var stem = context.PathBuilder.BuildFileStem(manifest.Platform, manifest.StartedAtUtc, manifest.DetectedTitle);
+            var stage = Path.Combine(context.SessionRoot, "processing", "test-publication");
+            Directory.CreateDirectory(stage);
+            var markdown = Path.Combine(stage, "staged.md");
+            var json = Path.Combine(stage, "staged.json");
+            await File.WriteAllTextAsync(markdown, "# preserved text");
+            await File.WriteAllTextAsync(json, "{\"text\":\"preserved\"}");
+            var result = await ProtectedPublicationTransaction.PublishAsync(manifest, context.ManifestPath, stem,
+                manifest.MergedAudioPath!, markdown, json, context.CreateConfig(), new FilePublishService(), CancellationToken.None);
+            File.Delete(result.JsonPath);
+            File.Delete(result.ReadyMarkerPath);
+            Assert.True(await ProtectedPublicationTransaction.CanResumeAsync(manifest, context.ManifestPath, stem, context.CreateConfig(), CancellationToken.None));
+            await File.WriteAllTextAsync(result.MarkdownPath, "user edit");
+            Assert.False(await ProtectedPublicationTransaction.CanResumeAsync(manifest, context.ManifestPath, stem, context.CreateConfig(), CancellationToken.None));
+            await Assert.ThrowsAsync<IOException>(() => ProtectedPublicationTransaction.ResumeAsync(manifest, context.ManifestPath, stem, context.CreateConfig(), CancellationToken.None));
+            Assert.Equal("user edit", await File.ReadAllTextAsync(result.MarkdownPath));
+            await File.WriteAllTextAsync(result.MarkdownPath, "# preserved text");
+            await context.ManifestStore.SaveAsync(manifest, context.ManifestPath);
+            var provider = new TrackingTranscriptionProvider();
+            var processor = new SessionProcessor(context.ManifestStore, context.PathBuilder, new WaveChunkMerger(), provider,
+                new TrackingDiarizationProvider(), new TranscriptRenderer(), new FilePublishService());
+            await processor.ProcessAsync(context.ManifestPath, context.CreateConfig());
+            Assert.Equal(0, provider.CallCount);
+            Assert.Equal(SessionState.Published, (await context.ManifestStore.LoadAsync(context.ManifestPath)).State);
+            Assert.False(ProtectedPublicationTransaction.Exists(context.ManifestPath));
+            Assert.Equal("{\"text\":\"preserved\"}", await File.ReadAllTextAsync(result.JsonPath));
+            Assert.True(File.Exists(result.ReadyMarkerPath));
+        }
+        finally { DeleteDirectory(context.Root); }
+    }
+
+    [Fact]
     public async Task PartialRecoveryPublishesAvailablePortionsWithHonestTimingAndCanResumeAfterConflict()
     {
         var context = await CreateQueuedSessionWithExistingAudioAsync(skipSpeakerLabeling: true);

@@ -142,6 +142,18 @@ public sealed class SessionProcessor
         var stem = manifest.ImportedSourceAudio is null
             ? PathBuilder.BuildFileStem(manifest.Platform, manifest.StartedAtUtc, title)
             : PathBuilder.BuildImportedFileStem(manifest.Platform, manifest.StartedAtUtc, title, manifest.SessionId);
+        if (protectExistingPublishedArtifacts && ProtectedPublicationTransaction.Exists(manifestPath))
+        {
+            var recovered = await ProtectedPublicationTransaction.ResumeAsync(manifest, manifestPath, stem, config, cancellationToken);
+            var note = await ProtectedPublicationTransaction.GetRecoveryNoteAsync(manifest, manifestPath, stem, config, cancellationToken);
+            await ManifestStore.SaveAsync(manifest with { State = SessionState.Published, TranscriptRecoveryNote = note,
+                ErrorSummary = null, ProcessingOverrides = manifest.ProcessingOverrides! with { ForceTranscription = false, ReusePriorTranscriptForRecovery = false },
+                TranscriptionStatus = new ProcessingStageStatus("transcription", StageExecutionState.Succeeded, DateTimeOffset.UtcNow, "Transcript recovered."),
+                PublishStatus = new ProcessingStageStatus("publish", StageExecutionState.Succeeded, DateTimeOffset.UtcNow, "Recovery published.") },
+                manifestPath, CancellationToken.None);
+            ProtectedPublicationTransaction.MarkCompleted(manifestPath);
+            return recovered;
+        }
         if (protectExistingPublishedArtifacts && manifest.ProcessingOverrides?.RecoverPartialAudio == true)
         {
             try
@@ -481,7 +493,10 @@ public sealed class SessionProcessor
             };
             await ManifestStore.SaveAsync(manifest, manifestPath, cancellationToken);
 
-            var published = await PublishService.PublishAsync(
+            var published = protectExistingPublishedArtifacts
+                ? await ProtectedPublicationTransaction.PublishAsync(manifest, manifestPath, stem, sourceAudioPath, markdownPath,
+                    jsonPath, config, PublishService, cancellationToken)
+                : await PublishService.PublishAsync(
                 sourceAudioPath,
                 markdownPath,
                 jsonPath,
@@ -497,6 +512,7 @@ public sealed class SessionProcessor
                 PublishStatus = new ProcessingStageStatus("publish", StageExecutionState.Succeeded, DateTimeOffset.UtcNow, "Artifacts published."),
             };
             await ManifestStore.SaveAsync(manifest, manifestPath, cancellationToken);
+            if (protectExistingPublishedArtifacts) ProtectedPublicationTransaction.MarkCompleted(manifestPath);
             manifest = await ApplyPostPublicationSpeakerNamesAsync(
                 manifestPath,
                 manifest,
@@ -1264,14 +1280,15 @@ public sealed class SessionProcessor
         await File.WriteAllTextAsync(markdownPath, stagedMarkdown, Encoding.UTF8, cancellationToken);
         await File.WriteAllTextAsync(jsonPath, document.ToJsonString(new JsonSerializerOptions { WriteIndented = true }), Encoding.UTF8, cancellationToken);
         if (!candidate.Fingerprint.IsCurrent()) throw new IOException("The staged transcript or source audio changed during recovery.");
-        var published = await PublishService.PublishAsync(audioPath, markdownPath, jsonPath, config.AudioOutputDir,
-            config.TranscriptOutputDir, stem, cancellationToken, protectExisting: true);
+        var published = await ProtectedPublicationTransaction.PublishAsync(manifest with { TranscriptRecoveryNote = note },
+            manifestPath, stem, audioPath, markdownPath, jsonPath, config, PublishService, cancellationToken);
         var completed = manifest with { State = SessionState.Published, TranscriptRecoveryNote = note,
             ProcessingOverrides = manifest.ProcessingOverrides! with { ForceTranscription = false, ReusePriorTranscriptForRecovery = false },
             TranscriptionStatus = new ProcessingStageStatus("transcription", StageExecutionState.Succeeded, DateTimeOffset.UtcNow, note),
             PublishStatus = new ProcessingStageStatus("publish", StageExecutionState.Succeeded, DateTimeOffset.UtcNow, "Earlier transcript recovered."),
             ErrorSummary = null };
         await ManifestStore.SaveAsync(completed, manifestPath, CancellationToken.None);
+        ProtectedPublicationTransaction.MarkCompleted(manifestPath);
         return published;
     }
 

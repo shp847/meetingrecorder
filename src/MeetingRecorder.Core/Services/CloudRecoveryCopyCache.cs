@@ -25,6 +25,7 @@ internal sealed class CloudRecoveryCopyCache
     }
 
     internal static string GetDefaultRoot() => Path.Combine(AppDataPaths.GetManagedAppRootForCurrentContext(), "recovery-cache");
+    internal string Root => _root;
 
     internal MeetingSessionManifest ResolveInputs(MeetingSessionManifest manifest)
     {

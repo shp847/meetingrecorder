@@ -3719,7 +3719,9 @@ public partial class MainWindow : Window
                 var manifest = await _manifestStore.LoadAsync(path, preparation.Token);
                 var title = string.IsNullOrWhiteSpace(manifest.DetectedTitle) ? manifest.SessionId : manifest.DetectedTitle;
                 var stem = _pathBuilder.BuildFileStem(manifest.Platform, manifest.StartedAtUtc, title);
-                if (!await PartialAudioRecoveryProcessor.CanResumeAsync(manifest, path, stem, config, preparation.Token) ||
+                var canResume = await PartialAudioRecoveryProcessor.CanResumeAsync(manifest, path, stem, config, preparation.Token) ||
+                    await ProtectedPublicationTransaction.CanResumeAsync(manifest, path, stem, config, preparation.Token);
+                if (!canResume ||
                     _recordingCoordinator.IsRecording || _processingQueue.GetStatusSnapshot().RunState != ProcessingQueueRunState.Idle ||
                     !_meetingCleanupWorkLedgerService.TryReserveStagedPartialRecovery(entry.Fingerprint, entry.UpdatedAtUtc, DateTimeOffset.UtcNow)) continue;
                 var queued = manifest with { State = SessionState.Queued, ErrorSummary = null,
