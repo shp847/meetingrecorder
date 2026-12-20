@@ -58,7 +58,7 @@ Defined in:
 
 What it does:
 
-- runs the safe serial build/test flow through `scripts\Test-All.ps1`; each run cleans its own `%USERPROFILE%\.meeting-recorder-test` subdirectory, and later runs reclaim abandoned owned directories after one day
+- runs the safe serial build/test flow through `scripts\Test-All.ps1`; each run cleans its own `%USERPROFILE%\.meeting-recorder-test` subdirectory, including long paths, without following reparse points. Later runs reclaim abandoned owned directories after one day.
 - builds the installer assets through `scripts\Build-Installer.ps1`
 - publishes the WPF shell as a loose self-contained apphost plus `MeetingRecorder.App.dll`, `.deps.json`, and `.runtimeconfig.json` when the release is self-contained, while leaving `AppPlatform.Deployment.Cli`, `MeetingRecorder.ProcessingWorker`, scripts, and `MeetingRecorder.product.json` as external bundle assets
 - explicitly sets `UseAppHost=true` for every portable publish, so inherited build properties cannot silently omit required stable apphosts

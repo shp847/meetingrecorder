@@ -15,6 +15,40 @@ if (((Get-Item -LiteralPath (Split-Path -Parent $testRuntimeParent) -Force).Attr
 }
 $resolvedTestRuntimeParent = (Resolve-Path -LiteralPath $testRuntimeParent).Path
 
+function Remove-TestRuntimeTree {
+    param([string]$Path)
+
+    # Windows PowerShell's Remove-Item can fail on long test fixture paths.
+    # Walk extended-length paths explicitly, and never follow reparse points.
+    $extended = if ($Path.StartsWith('\\')) { '\\?\UNC\' + $Path.Substring(2) } else { '\\?\' + $Path }
+    $pending = New-Object 'System.Collections.Generic.Stack[object]'
+    $pending.Push([pscustomobject]@{ Path = $extended; Visited = $false })
+    while ($pending.Count -gt 0) {
+        $entry = $pending.Pop()
+        $attributes = [IO.File]::GetAttributes($entry.Path)
+        $isDirectory = ($attributes -band [IO.FileAttributes]::Directory) -ne 0
+        if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            if ($isDirectory) { [IO.Directory]::Delete($entry.Path, $false) }
+            else { [IO.File]::Delete($entry.Path) }
+        }
+        elseif ($isDirectory -and -not $entry.Visited) {
+            $pending.Push([pscustomobject]@{ Path = $entry.Path; Visited = $true })
+            foreach ($child in [IO.Directory]::EnumerateFileSystemEntries($entry.Path)) {
+                $pending.Push([pscustomobject]@{ Path = $child; Visited = $false })
+            }
+        }
+        elseif ($isDirectory) {
+            [IO.Directory]::Delete($entry.Path, $false)
+        }
+        else {
+            if (($attributes -band [IO.FileAttributes]::ReadOnly) -ne 0) {
+                [IO.File]::SetAttributes($entry.Path, [IO.FileAttributes]([int]$attributes -band (-bnot [int][IO.FileAttributes]::ReadOnly)))
+            }
+            [IO.File]::Delete($entry.Path)
+        }
+    }
+}
+
 function Remove-OwnedTestRuntime {
     param([string]$Path)
 
@@ -26,7 +60,7 @@ function Remove-OwnedTestRuntime {
                 ((Get-Item -LiteralPath $resolved -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
                 throw 'Test runtime is outside its expected parent or is a reparse point.'
             }
-            Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction Stop
+            Remove-TestRuntimeTree -Path $resolved
             return
         }
         catch {
