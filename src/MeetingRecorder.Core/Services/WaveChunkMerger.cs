@@ -29,12 +29,57 @@ public sealed class WaveChunkMerger
     public Task<string> MergeAsync(
         IReadOnlyList<string> chunkPaths,
         string outputPath,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        StageCaptureMergeAsync(outputPath, path => MergeWaveChunksAsync(chunkPaths, path, cancellationToken), cancellationToken);
+
+    public Task<string> MergeAsync(
+        IReadOnlyList<string> loopbackChunkPaths,
+        IReadOnlyList<string> microphoneChunkPaths,
+        string outputPath,
+        CancellationToken cancellationToken = default) =>
+        StageCaptureMergeAsync(outputPath,
+            path => MergeCaptureAsync(loopbackChunkPaths, microphoneChunkPaths, path, cancellationToken), cancellationToken);
+
+    public Task<string> MergeAsync(
+        IReadOnlyList<string> loopbackChunkPaths,
+        IReadOnlyList<MicrophoneCaptureSegment> microphoneCaptureSegments,
+        DateTimeOffset sessionStartedAtUtc,
+        DateTimeOffset? sessionEndedAtUtc,
+        string outputPath,
+        CancellationToken cancellationToken = default) =>
+        StageCaptureMergeAsync(outputPath, path => MergeCaptureAsync(loopbackChunkPaths, microphoneCaptureSegments,
+            sessionStartedAtUtc, sessionEndedAtUtc, path, cancellationToken), cancellationToken);
+
+    private static async Task<string> StageCaptureMergeAsync(
+        string outputPath, Func<string, Task<string>> merge, CancellationToken cancellationToken)
     {
-        return MergeWaveChunksAsync(chunkPaths, outputPath, cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
+        var outputDirectory = Path.GetDirectoryName(outputPath)
+            ?? throw new InvalidOperationException("Output path must have a directory.");
+        var scratch = Path.Combine(outputDirectory, $".capture-merge-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(scratch);
+        try
+        {
+            var stagedPath = Path.Combine(scratch, Path.GetFileName(outputPath));
+            await merge(stagedPath);
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(stagedPath, outputPath, overwrite: true);
+            return outputPath;
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(scratch, recursive: true);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                // Preserve the merge result or original error if scratch cleanup is blocked.
+            }
+        }
     }
 
-    public async Task<string> MergeAsync(
+    private static async Task<string> MergeCaptureAsync(
         IReadOnlyList<string> loopbackChunkPaths,
         IReadOnlyList<string> microphoneChunkPaths,
         string outputPath,
@@ -77,7 +122,7 @@ public sealed class WaveChunkMerger
         }
     }
 
-    public async Task<string> MergeAsync(
+    private static async Task<string> MergeCaptureAsync(
         IReadOnlyList<string> loopbackChunkPaths,
         IReadOnlyList<MicrophoneCaptureSegment> microphoneCaptureSegments,
         DateTimeOffset sessionStartedAtUtc,

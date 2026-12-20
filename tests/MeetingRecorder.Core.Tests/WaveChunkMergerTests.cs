@@ -82,11 +82,15 @@ public sealed class WaveChunkMergerTests
 
         var merger = new WaveChunkMerger();
         var outputPath = Path.Combine(root, "merged.wav");
+        byte[] previousOutput = [1, 2, 3];
+        await File.WriteAllBytesAsync(outputPath, previousOutput);
 
         var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             merger.MergeAsync([firstChunk, secondChunk], outputPath));
 
         Assert.Contains("share the same format", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(previousOutput, await File.ReadAllBytesAsync(outputPath));
+        Assert.Empty(Directory.EnumerateDirectories(root));
     }
 
     [Fact]

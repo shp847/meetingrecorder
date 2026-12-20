@@ -51,6 +51,8 @@ The shared deployment engine also persists install provenance for diagnostics un
 The MSI uninstall path also preserves user data by design. Removing `Meeting Recorder` from Windows only removes the managed app files under `%USERPROFILE%\MeetingRecorder` plus the current-user shortcuts. It does not remove `%LOCALAPPDATA%\MeetingRecorder`, `Documents\Meetings\Recordings`, `Documents\Meetings\Transcripts`, or `Documents\Meetings\Archive`, so a fresh install can pick up your existing settings, models, logs, and published meeting outputs.
 After a meeting publishes successfully, current builds keep the published recording as the retained audio copy, prune raw capture chunks from `%LOCALAPPDATA%\MeetingRecorder\work`, and delete redundant work-cache processing WAVs when a matching published recording exists. Startup also reclaims those artifacts from older already-published sessions.
 
+Capture merges use a temporary workspace. If a merge fails or is canceled, the app removes its temporary files and keeps the original capture chunks and any earlier merged recording for recovery. A successful merge replaces the prior output only after the new WAV is complete.
+
 User-facing installer and updater rule:
 
 - write a persistent diagnostic log under `%TEMP%\MeetingRecorderInstaller`
