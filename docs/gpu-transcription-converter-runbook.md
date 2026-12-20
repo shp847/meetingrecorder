@@ -5,11 +5,14 @@ Recorder, its installer, app settings, model catalog, or shipped assets.
 
 ## Boundaries
 
-- Use only `C:\\code\\MeetingRecorder-TestRuntime\\gpu-converter-bootstrap` or
-  another disposable root outside this repository.
+- Use a disposable root outside this repository for converter and corpus runs.
+  The ignored `.local-recovery/legacy-runtime` directory preserves an older
+  experiment for future reuse; it is an archive, not a runnable fixture root.
+  Stage the required files outside the repository and rebase their old absolute
+  paths before use. Corpus input validation rejects paths inside the checkout.
 - Use only synthetic or explicitly approved consented WAV files.
-- Never copy converter environments, model files, tokens, logs, or benchmark
-  outputs into this repository.
+- Never add converter environments, model files, tokens, logs, benchmark
+  outputs, or private corpus data to source control.
 - Do not use the experimental Windows ML Runtime API. The candidate runtime is
   self-contained Windows ML supported ONNX APIs with DirectML.
 
