@@ -10,6 +10,10 @@ instructions.
 
 ## Repository Workflows And Commands
 
+- Use the existing `C:\code\Meeting Recorder` checkout on `main` for this
+  project. Do not create branches, worktrees, or sibling repository copies.
+- `.local-recovery` contains preserved local recovery material, not build output.
+  Do not delete it without checking its contents and recovery requirements.
 - This is a Windows/.NET 8 WPF app with xUnit tests. `MeetingRecorder.sln` is
   the full product solution; `AppPlatform.sln` scopes the reusable platform
   projects and `tests\AppPlatform.Tests`.
@@ -20,7 +24,11 @@ instructions.
   `scripts\Test-All.ps1`; it shuts down dotnet build servers, builds
   core/app/worker/installer/test projects serially with
   `RestoreIgnoreFailedSources=true` and `NuGetAudit=false`, then runs
-  `MeetingRecorder.Core.Tests` and `MeetingRecorder.IntegrationTests`.
+  `MeetingRecorder.Core.Tests` and `MeetingRecorder.IntegrationTests`. Each run
+  uses and cleans its own `%USERPROFILE%\.meeting-recorder-test`
+  subdirectory; later runs reclaim abandoned owned directories after one day
+  when their lock is free. Keep private fixtures outside the repository and
+  `%LOCALAPPDATA%\MeetingRecorder` app data.
 - AppPlatform verification gap: `tests\AppPlatform.Tests` exists in both
   solutions but is not invoked by `scripts\Test-All.ps1`. AppPlatform, shared
   deployment/update, or extraction-workflow changes use

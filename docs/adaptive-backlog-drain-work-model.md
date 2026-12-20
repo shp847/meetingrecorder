@@ -176,9 +176,13 @@ master Smart Cleanup pause stops new dispatches without altering active work.
 
 ## Windows test runtime root
 
-`scripts/Test-All.ps1` routes `TEMP` and `TMP` to the isolated sibling
-`C:\code\MeetingRecorder-TestRuntime` root for its lifetime. This avoids endpoint-protection
-quarantine of deliberately fake installer payloads under shared Windows Temp.
-The root remains outside source control and Meeting Recorder app data, so
-private-fixture tests retain their isolation boundary. Production install,
-update, and recording paths stay unchanged.
+`scripts/Test-All.ps1` routes `TEMP` and `TMP` to a unique directory beneath
+`%USERPROFILE%\.meeting-recorder-test` for each invocation. This short root is
+outside both the repository and `%LOCALAPPDATA%\MeetingRecorder` app data.
+This avoids endpoint-protection quarantine of deliberately fake installer
+payloads under shared Windows Temp. The script restores the original environment
+and removes its own directory when it exits normally or reports a failure.
+Later runs reclaim marked directories abandoned for at least one day only when
+their owner lock is no longer held. The script does not remove older unmarked
+files or the previous sibling runtime root. Production install, update, and
+recording paths stay unchanged.

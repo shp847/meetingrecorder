@@ -1,4 +1,5 @@
 .artifacts/
+.local-recovery/
 .tmp/
 .tmp-integration/
 restore-output.log
