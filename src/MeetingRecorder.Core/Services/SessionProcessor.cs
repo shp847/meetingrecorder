@@ -154,12 +154,17 @@ public sealed class SessionProcessor
             ProtectedPublicationTransaction.MarkCompleted(manifestPath);
             return recovered;
         }
-        if (protectExistingPublishedArtifacts && manifest.ProcessingOverrides?.RecoverPartialAudio == true)
+        var autoRecoveryRequested = manifest.AutomaticModelRecoveryOwnershipVersion is not null || manifest.AutomaticModelRecoverySha256 is not null ||
+            manifest.AutomaticModelRecoveryAudioSha256 is not null || manifest.AutomaticModelRecoveryPublishedAudioSha256 is not null ||
+            manifest.AutomaticModelRecoveryAttemptId is not null;
+        var splitCapture = !autoRecoveryRequested && manifest.ProcessingOverrides?.RecoverPartialAudio != true &&
+            manifest.PartialAudioRecovery is null && BoundedCaptureAudioWriter.NeedsSplit(manifest);
+        if (splitCapture || protectExistingPublishedArtifacts && manifest.ProcessingOverrides?.RecoverPartialAudio == true)
         {
             try
             {
                 return await PartialAudioRecoveryProcessor.ProcessAsync(manifest, manifestPath, stem, config, ManifestStore,
-                    TranscriptionProvider, TranscriptRenderer, PublishService, cancellationToken);
+                    TranscriptionProvider, TranscriptRenderer, PublishService, cancellationToken, splitCapture);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
@@ -245,9 +250,18 @@ public sealed class SessionProcessor
                 DateTimeOffset.UtcNow,
                 "Loaded persisted transcript snapshot from a prior attempt.");
 
+        FilePublishService.AudioPublicationEvidence? audioEvidence = null;
         try
         {
-            await PublishService.PublishAudioAsync(sourceAudioPath, config.AudioOutputDir, stem, cancellationToken, protectExistingPublishedArtifacts);
+            var outputAudio = Path.Combine(config.AudioOutputDir, stem + ".wav");
+            Directory.CreateDirectory(config.AudioOutputDir);
+            if (!protectExistingPublishedArtifacts && !File.Exists(outputAudio) &&
+                MeetingRecoverySourceInspector.InputsWithinRoots([sourceAudioPath], [sessionRoot]) &&
+                MeetingRecoverySourceInspector.HasNoReparseAncestors(sourceAudioPath, sessionRoot) &&
+                MeetingRecoverySourceInspector.HasNoReparseAncestors(outputAudio, config.AudioOutputDir))
+                audioEvidence = await PublishService.PublishNewAudioWithEvidenceAsync(sourceAudioPath, config.AudioOutputDir, stem, cancellationToken);
+            else
+                await PublishService.PublishAudioAsync(sourceAudioPath, config.AudioOutputDir, stem, cancellationToken, protectExistingPublishedArtifacts);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -269,6 +283,8 @@ public sealed class SessionProcessor
         manifest = manifest with
         {
             State = SessionState.Processing,
+            PublishedAudioSourceSha256 = protectExistingPublishedArtifacts ? manifest.PublishedAudioSourceSha256 : audioEvidence?.SourceSha256,
+            PublishedAudioSha256 = protectExistingPublishedArtifacts ? manifest.PublishedAudioSha256 : audioEvidence?.PublishedSha256,
             MergedAudioPath = MeetingRecoverySourceInspector.InputsWithinRoots([sourceAudioPath], [CloudRecoveryCopyCache.GetDefaultRoot()])
                 ? manifest.MergedAudioPath : sourceAudioPath,
             ProcessingOverrides = persistedTranscription is not null && protectExistingPublishedArtifacts

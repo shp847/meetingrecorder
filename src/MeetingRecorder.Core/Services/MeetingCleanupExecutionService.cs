@@ -89,12 +89,43 @@ internal sealed partial class MeetingCleanupExecutionService
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        EnsureSingleAudioArtifact(meeting);
         var destinationDirectory = Path.Combine(archiveDirectory, category, meeting.Stem);
+        var sources = new[] { meeting.AudioPath, meeting.MarkdownPath, meeting.JsonPath, meeting.ReadyMarkerPath }
+            .Where(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path))
+            .Select(path => Path.GetFullPath(path!)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (sources.GroupBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase).Any(group => group.Count() > 1) ||
+            sources.Any(path => File.Exists(Path.Combine(destinationDirectory, Path.GetFileName(path))) ||
+                Directory.Exists(Path.Combine(destinationDirectory, Path.GetFileName(path)))))
+            throw new IOException("Archive destination already contains an artifact; existing files were kept.");
         Directory.CreateDirectory(destinationDirectory);
-        MoveIfPresent(meeting.AudioPath, destinationDirectory);
-        MoveIfPresent(meeting.MarkdownPath, destinationDirectory);
-        MoveIfPresent(meeting.JsonPath, destinationDirectory);
-        MoveIfPresent(meeting.ReadyMarkerPath, destinationDirectory);
+        var moved = new List<(string Source, string Destination)>();
+        try
+        {
+            foreach (var source in sources)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var destination = Path.Combine(destinationDirectory, Path.GetFileName(source));
+                File.Move(source, destination);
+                moved.Add((source, destination));
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or OperationCanceledException)
+        {
+            var incomplete = false;
+            foreach (var (source, destination) in moved.AsEnumerable().Reverse())
+            {
+                try
+                {
+                    if (File.Exists(source) || Directory.Exists(source)) { incomplete = true; continue; }
+                    File.Move(destination, source);
+                }
+                catch (Exception restoreError) when (restoreError is IOException or UnauthorizedAccessException)
+                { incomplete = true; }
+            }
+            if (incomplete) throw new IOException("Archive was interrupted; some files remain in the archive for recovery.", exception);
+            throw;
+        }
         CloudFileStorageOptimizer.MarkUnpinnedRecursive(destinationDirectory);
         return Task.CompletedTask;
     }
@@ -104,6 +135,7 @@ internal sealed partial class MeetingCleanupExecutionService
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        EnsureSingleAudioArtifact(meeting);
 
         DeleteFileIfPresent(meeting.AudioPath);
         DeleteFileIfPresent(meeting.MarkdownPath);
@@ -149,6 +181,7 @@ internal sealed partial class MeetingCleanupExecutionService
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        foreach (var meeting in meetings) EnsureSingleAudioArtifact(meeting);
 
         var orderedMeetings = meetings
             .Where(meeting => !string.IsNullOrWhiteSpace(meeting.Stem))
@@ -187,20 +220,21 @@ internal sealed partial class MeetingCleanupExecutionService
         Directory.CreateDirectory(Path.GetDirectoryName(finalAudioPath)!);
         Directory.CreateDirectory(Path.GetDirectoryName(finalMarkdownPath)!);
 
-        if (File.Exists(finalAudioPath))
-        {
-            File.Delete(finalAudioPath);
-        }
-
-        if (File.Exists(finalMarkdownPath))
-        {
-            File.Delete(finalMarkdownPath);
-        }
-
-        File.Move(temporaryAudioPath, finalAudioPath);
-        File.Move(temporaryMarkdownPath, finalMarkdownPath);
+        PublishMergedArtifacts(temporaryAudioPath, temporaryMarkdownPath, finalAudioPath, finalMarkdownPath);
 
         return new MeetingCleanupMergeResult(mergedStem, archiveDirectory);
+    }
+
+    internal static void PublishMergedArtifacts(string temporaryAudioPath, string temporaryMarkdownPath,
+        string finalAudioPath, string finalMarkdownPath)
+    {
+        if (File.Exists(finalAudioPath) || Directory.Exists(finalAudioPath) ||
+            File.Exists(finalMarkdownPath) || Directory.Exists(finalMarkdownPath))
+            throw new IOException("A merge destination appeared during processing; existing files were kept.");
+        // Both moves are non-overwriting. If a later move fails, the staged and
+        // archived originals stay available for recovery.
+        File.Move(temporaryAudioPath, finalAudioPath);
+        File.Move(temporaryMarkdownPath, finalMarkdownPath);
     }
 
     public Task<MeetingOutputRecord> RenameMeetingAsync(
@@ -218,6 +252,12 @@ internal sealed partial class MeetingCleanupExecutionService
             suggestedTitle,
             workDir,
             cancellationToken);
+    }
+
+    internal static void EnsureSingleAudioArtifact(MeetingOutputRecord meeting)
+    {
+        if (meeting.IsSegmentedCapture)
+            throw new InvalidOperationException("This action only supports meetings that have one audio file.");
     }
 
     private static async Task<string> BuildMergedMarkdownAsync(
@@ -276,6 +316,8 @@ internal sealed partial class MeetingCleanupExecutionService
 
     private static void EnsureTargetIsSelectedOrAbsent(string targetPath, IEnumerable<string?> selectedPaths)
     {
+        if (Directory.Exists(targetPath))
+            throw new IOException("A directory already occupies the requested merge target.");
         if (!File.Exists(targetPath))
         {
             return;
@@ -321,23 +363,6 @@ internal sealed partial class MeetingCleanupExecutionService
         }
 
         return string.Join(Environment.NewLine, lines).TrimEnd();
-    }
-
-    private static void MoveIfPresent(string? sourcePath, string destinationDirectory)
-    {
-        if (string.IsNullOrWhiteSpace(sourcePath) || !File.Exists(sourcePath))
-        {
-            return;
-        }
-
-        var destinationPath = Path.Combine(destinationDirectory, Path.GetFileName(sourcePath));
-        if (File.Exists(destinationPath))
-        {
-            File.Delete(sourcePath);
-            return;
-        }
-
-        File.Move(sourcePath, destinationPath);
     }
 
     private static void DeleteFileIfPresent(string? path)

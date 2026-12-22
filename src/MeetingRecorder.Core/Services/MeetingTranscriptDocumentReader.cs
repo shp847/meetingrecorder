@@ -14,7 +14,7 @@ internal static class MeetingTranscriptDocumentReader
 
     public static MeetingTranscriptReaderResult Read(string? jsonPath, string? markdownPath)
     {
-        var hasJson = !string.IsNullOrWhiteSpace(jsonPath) && File.Exists(jsonPath) && !CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(jsonPath);
+        var hasJson = !string.IsNullOrWhiteSpace(jsonPath) && CloudFileStorageOptimizer.IsLocalContentReadable(jsonPath);
         if (hasJson &&
             TryReadJsonTranscript(
                 jsonPath!,
@@ -41,7 +41,7 @@ internal static class MeetingTranscriptDocumentReader
                 invalidSplitCount);
         }
 
-        var hasMarkdown = !string.IsNullOrWhiteSpace(markdownPath) && File.Exists(markdownPath) && !CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(markdownPath);
+        var hasMarkdown = !string.IsNullOrWhiteSpace(markdownPath) && CloudFileStorageOptimizer.IsLocalContentReadable(markdownPath);
         if (hasMarkdown && TryReadMarkdownTranscript(markdownPath!, out var markdownRows, out var markdownSegments))
         {
             return new MeetingTranscriptReaderResult(
@@ -139,7 +139,7 @@ internal static class MeetingTranscriptDocumentReader
         priorOverrideCount = 0;
         priorSplitCount = 0;
         invalidSplitCount = 0;
-        if (CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(jsonPath)) return false;
+        if (!CloudFileStorageOptimizer.IsLocalContentReadable(jsonPath)) return false;
         try
         {
             var root = JsonNode.Parse(File.ReadAllText(jsonPath)) as JsonObject;
@@ -256,7 +256,7 @@ internal static class MeetingTranscriptDocumentReader
     private static bool TryReadMarkdownTranscriptSegments(string markdownPath, out IReadOnlyList<TranscriptSegment> segments)
     {
         segments = Array.Empty<TranscriptSegment>();
-        if (CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(markdownPath)) return false;
+        if (!CloudFileStorageOptimizer.IsLocalContentReadable(markdownPath)) return false;
         try
         {
             var markdownSegments = new List<TranscriptSegment>();

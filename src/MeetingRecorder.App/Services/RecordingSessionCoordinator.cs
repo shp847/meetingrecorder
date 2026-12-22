@@ -69,7 +69,7 @@ internal sealed record LoopbackCaptureStatusSnapshot(
 
 internal sealed class RecordingSessionCoordinator
 {
-    private const long MinimumRecordingFreeBytes = 1L * 1024L * 1024L * 1024L;
+    private const long MinimumRecordingFreeBytes = TranscriptFirstRetention.LowSpaceBytes;
     private static readonly TimeSpan LoopbackSwapCooldown = TimeSpan.FromSeconds(45);
 
     private readonly LiveAppConfig _config;

@@ -20,6 +20,89 @@ public sealed class MeetingCleanupExecutionServiceTests : IDisposable
         _catalog = new MeetingOutputCatalogService(_pathBuilder);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ArchiveCollisionPreservesAllSourceArtifacts(bool matchingContent)
+    {
+        var audioDir = CreateDirectory("audio"); var transcriptDir = CreateDirectory("transcripts"); var archive = CreateDirectory("archive");
+        const string stem = "fixture"; var audio = Path.Combine(audioDir, stem + ".wav"); var markdown = Path.Combine(transcriptDir, stem + ".md");
+        await WriteSilentWaveFileAsync(audio, TimeSpan.FromSeconds(1));
+        await File.WriteAllTextAsync(markdown, "current transcript");
+        var destination = Path.Combine(archive, "category", stem); Directory.CreateDirectory(destination);
+        var existing = Path.Combine(destination, stem + ".md");
+        await File.WriteAllTextAsync(existing, matchingContent ? "current transcript" : "older transcript");
+        var audioBefore = await File.ReadAllBytesAsync(audio); var markdownBefore = await File.ReadAllBytesAsync(markdown);
+        var record = new MeetingOutputRecord(stem, "Fixture", DateTimeOffset.UtcNow, MeetingPlatform.Teams,
+            TimeSpan.Zero, audio, markdown, null, null, null, null, Array.Empty<MeetingAttendee>(), false, null);
+        var service = new MeetingCleanupExecutionService(_pathBuilder, _catalog);
+        await Assert.ThrowsAsync<IOException>(() => service.ArchiveMeetingAsync(record, archive, "category", CancellationToken.None));
+        Assert.Equal(audioBefore, await File.ReadAllBytesAsync(audio));
+        Assert.Equal(markdownBefore, await File.ReadAllBytesAsync(markdown));
+        Assert.Equal(matchingContent ? "current transcript" : "older transcript", await File.ReadAllTextAsync(existing));
+        Assert.False(File.Exists(Path.Combine(destination, stem + ".wav")));
+    }
+
+    [Fact]
+    public async Task ArchiveFailureAfterFirstMoveRestoresAlreadyMovedFiles()
+    {
+        var audioDir = CreateDirectory("audio"); var transcriptDir = CreateDirectory("transcripts"); var archive = CreateDirectory("archive");
+        const string stem = "fixture"; var audio = Path.Combine(audioDir, stem + ".wav"); var markdown = Path.Combine(transcriptDir, stem + ".md");
+        await WriteSilentWaveFileAsync(audio, TimeSpan.FromSeconds(1));
+        await File.WriteAllTextAsync(markdown, "current transcript");
+        var audioBefore = await File.ReadAllBytesAsync(audio);
+        var record = new MeetingOutputRecord(stem, "Fixture", DateTimeOffset.UtcNow, MeetingPlatform.Teams,
+            TimeSpan.Zero, audio, markdown, null, null, null, null, Array.Empty<MeetingAttendee>(), false, null);
+        var service = new MeetingCleanupExecutionService(_pathBuilder, _catalog);
+        await using (var editing = new FileStream(markdown, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            await Assert.ThrowsAsync<IOException>(() => service.ArchiveMeetingAsync(record, archive, "category", CancellationToken.None));
+            Assert.Equal(audioBefore, await File.ReadAllBytesAsync(audio));
+            Assert.False(File.Exists(Path.Combine(archive, "category", stem, stem + ".wav")));
+        }
+        Assert.Equal("current transcript", await File.ReadAllTextAsync(markdown));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task MergePromotionKeepsLateDestinationAndStagedOutputs(bool audioCollision)
+    {
+        var staging = CreateDirectory("staging"); var output = CreateDirectory("output");
+        var stagedAudio = Path.Combine(staging, "audio.wav"); var stagedMarkdown = Path.Combine(staging, "transcript.md");
+        var finalAudio = Path.Combine(output, "audio.wav"); var finalMarkdown = Path.Combine(output, "transcript.md");
+        await File.WriteAllTextAsync(stagedAudio, "staged audio"); await File.WriteAllTextAsync(stagedMarkdown, "staged transcript");
+        var collision = audioCollision ? finalAudio : finalMarkdown;
+        await File.WriteAllTextAsync(collision, "new user data");
+        Assert.Throws<IOException>(() => MeetingCleanupExecutionService.PublishMergedArtifacts(stagedAudio, stagedMarkdown, finalAudio, finalMarkdown));
+        Assert.Equal("new user data", await File.ReadAllTextAsync(collision));
+        Assert.Equal("staged audio", await File.ReadAllTextAsync(stagedAudio));
+        Assert.Equal("staged transcript", await File.ReadAllTextAsync(stagedMarkdown));
+        Assert.False(File.Exists(audioCollision ? finalMarkdown : finalAudio));
+    }
+
+    [Fact]
+    public async Task MergeDestinationDirectoryIsRejectedBeforeArchivingSources()
+    {
+        var audioDir = CreateDirectory("audio"); var transcriptDir = CreateDirectory("transcripts"); var archive = CreateDirectory("archive");
+        var firstAudio = Path.Combine(audioDir, "first.wav"); var secondAudio = Path.Combine(audioDir, "second.wav");
+        var firstMarkdown = Path.Combine(transcriptDir, "first.md"); var secondMarkdown = Path.Combine(transcriptDir, "second.md");
+        await WriteSilentWaveFileAsync(firstAudio, TimeSpan.FromSeconds(1)); await WriteSilentWaveFileAsync(secondAudio, TimeSpan.FromSeconds(1));
+        await File.WriteAllTextAsync(firstMarkdown, "first"); await File.WriteAllTextAsync(secondMarkdown, "second");
+        var start = DateTimeOffset.Parse("2026-01-01T12:00:00Z");
+        var first = new MeetingOutputRecord("first", "Fixture", start, MeetingPlatform.Teams, TimeSpan.Zero,
+            firstAudio, firstMarkdown, null, null, null, null, Array.Empty<MeetingAttendee>(), false, null);
+        var second = new MeetingOutputRecord("second", "Fixture", start.AddMinutes(1), MeetingPlatform.Teams, TimeSpan.Zero,
+            secondAudio, secondMarkdown, null, null, null, null, Array.Empty<MeetingAttendee>(), false, null);
+        var target = Path.Combine(transcriptDir, _pathBuilder.BuildFileStem(first.Platform, start, "Fixture") + ".md");
+        Directory.CreateDirectory(target);
+        var service = new MeetingCleanupExecutionService(_pathBuilder, _catalog);
+        await Assert.ThrowsAsync<IOException>(() => service.MergeMeetingsAsync(first, second, "Fixture", audioDir, transcriptDir, archive));
+        Assert.True(File.Exists(firstAudio)); Assert.True(File.Exists(secondAudio));
+        Assert.Equal("first", await File.ReadAllTextAsync(firstMarkdown)); Assert.Equal("second", await File.ReadAllTextAsync(secondMarkdown));
+        Assert.True(Directory.Exists(target));
+    }
+
     [Fact]
     public async Task ArchiveMeetingAsync_Moves_All_Related_Artifacts_Together()
     {

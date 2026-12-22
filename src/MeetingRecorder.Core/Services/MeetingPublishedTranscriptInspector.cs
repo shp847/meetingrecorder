@@ -15,7 +15,7 @@ public static class MeetingPublishedTranscriptInspector
             foreach (var path in new[] { markdown, json, marker })
             {
                 _ = File.GetAttributes(path);
-                if (CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(path) || new FileInfo(path).Length == 0)
+                if (!CloudFileStorageOptimizer.IsLocalContentReadable(path) || new FileInfo(path).Length == 0)
                     return MeetingRecommendationAvailability.Unknown;
             }
             if (!File.ReadAllText(markdown).Contains("## Transcript", StringComparison.Ordinal)) return MeetingRecommendationAvailability.Unknown;

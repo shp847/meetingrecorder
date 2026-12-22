@@ -60,18 +60,68 @@ public sealed record MeetingSessionManifest
 
     public string? ErrorSummary { get; init; }
 
+    /// <summary>Quality state of the current generated transcript revision; null denotes legacy unknown.</summary>
+    public TranscriptRevisionQuality? TranscriptRevisionQuality { get; init; }
+
+    public TranscriptQualityRevisionBinding? TranscriptQualityRevisionBinding { get; init; }
+
+    /// <summary>Typed reason for a transcription prerequisite failure; not a retry authorization.</summary>
+    public ProcessingBlockReason? TranscriptionBlockReason { get; init; }
+
+    /// <summary>Model bytes already tried by unattended first-pass recovery.</summary>
+    public string? AutomaticModelRecoverySha256 { get; init; }
+
+    public string? AutomaticModelRecoveryAudioSha256 { get; init; }
+
+    public string? AutomaticModelRecoveryPublishedAudioSha256 { get; init; }
+
+    public Guid? AutomaticModelRecoveryAttemptId { get; init; }
+
+    /// <summary>Ownership protocol bound to this automatic recovery attempt, if any.</summary>
+    public int? AutomaticModelRecoveryOwnershipVersion { get; init; }
+
+    public int AutomaticModelRecoveryAttemptCount { get; init; }
+
+    public DateTimeOffset? AutomaticModelRecoveryRetryAfterUtc { get; init; }
+
+    public string? PublishedAudioSourceSha256 { get; init; }
+
+    public string? PublishedAudioSha256 { get; init; }
+
+    /// <summary>Verified final source awaiting cleanup after the published copy became authoritative.</summary>
+    public PendingPublishedAudioCleanup? PendingPublishedAudioCleanup { get; init; }
+
     /// <summary>Visible provenance when an older transcript was recovered without verified source identity.</summary>
     public string? TranscriptRecoveryNote { get; init; }
 
     public PartialAudioRecoveryInfo? PartialAudioRecovery { get; init; }
 
+    public DateTimeOffset? AudioRetentionVerifiedAtUtc { get; init; }
+
+    public IReadOnlyList<AudioRetentionFileVersion>? AudioRetentionPlaybackVersions { get; init; }
+
+    /// <summary>Local playback removal was submitted; OneDrive cloud propagation is not confirmed.</summary>
+    public DateTimeOffset? PlaybackAudioExpiredAtUtc { get; init; }
+
+    /// <summary>Audio expiry was admitted but may have been interrupted before all files were removed.</summary>
+    public DateTimeOffset? PlaybackAudioExpiryStartedAtUtc { get; init; }
+
+    public DateTimeOffset? FailedAudioExpiredAtUtc { get; init; }
+
     // Recorded only when the Teams accessibility tree proves this was playback.
     public TeamsRecordingPlaybackProvenance? TeamsRecordingPlayback { get; init; }
 }
 
+public sealed record PendingPublishedAudioCleanup(string OriginalPath, string PublishedPath, string OriginalSha256, string PublishedSha256);
+
+public sealed record AudioRetentionFileVersion(string Path, long Length, long LastWriteTimeUtcTicks, string? FileIdentity = null);
+
 public sealed record PartialAudioRecoveryPart(string Track, int Index, string FileName, TimeSpan? Start, TimeSpan Duration);
 public sealed record PartialAudioRecoveryGap(string Track, int Index, TimeSpan? Start, TimeSpan? End);
-public sealed record PartialAudioRecoveryInfo(IReadOnlyList<PartialAudioRecoveryPart> Parts, IReadOnlyList<PartialAudioRecoveryGap> Gaps);
+public sealed record PartialAudioRecoveryInfo(IReadOnlyList<PartialAudioRecoveryPart> Parts, IReadOnlyList<PartialAudioRecoveryGap> Gaps)
+{
+    public bool IsSegmentedCapture { get; init; }
+}
 
 public sealed record TeamsRecordingPlaybackProvenance(
     string RecordingId,

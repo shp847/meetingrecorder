@@ -45,6 +45,8 @@ public enum ProcessingBlockReason
     BlockedModel = 1,
     BlockedSource = 2,
     BlockedCapacity = 3,
+    BlockedProvider = 4,
+    BlockedConcurrentEdit = 5,
 }
 
 public sealed record CleanupJobLease(

@@ -168,7 +168,21 @@ public sealed record DiarizationMetadata
 
     [JsonPropertyName("diagnosticMessage")]
     public string? DiagnosticMessage { get; init; }
+
+    [JsonPropertyName("windowReconciliation")]
+    public DiarizationWindowReconciliationMetrics? WindowReconciliation { get; init; }
 }
+
+/// <summary>Aggregate counts only; contains no voice, speaker, or transcript content.</summary>
+public sealed record DiarizationWindowReconciliationMetrics(
+    int WindowCount,
+    int RawSpeakerCount,
+    int RawTurnCount,
+    int? ReconciledSpeakerCount,
+    int? ReconciledTurnCount,
+    int SelectedSpeakerCount,
+    int SelectedTurnCount,
+    bool EmbeddingExtractionSucceeded);
 
 public sealed record MeetingProcessingMetadata(
     string? TranscriptionModelFileName,
@@ -177,4 +191,12 @@ public sealed record MeetingProcessingMetadata(
     IReadOnlyList<SpeakerTurn>? SpeakerTurns = null,
     DiarizationMetadata? DiarizationMetadata = null,
     IReadOnlyList<SpeakerVoiceSample>? SpeakerVoiceSamples = null,
-    IReadOnlyList<SpeakerClusterMergeMetadata>? SpeakerClusterMerges = null);
+    IReadOnlyList<SpeakerClusterMergeMetadata>? SpeakerClusterMerges = null)
+{
+    [JsonPropertyName("diarizationSourceSha256")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DiarizationSourceSha256 { get; init; }
+    [JsonPropertyName("diarizationTurnsSha256")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DiarizationTurnsSha256 { get; init; }
+}

@@ -2,6 +2,11 @@ using System.Text.Json.Serialization;
 
 namespace MeetingRecorder.Core.Domain;
 
+public sealed record TimedWord(
+    [property: JsonPropertyName("text")] string Text,
+    [property: JsonPropertyName("start")] TimeSpan Start,
+    [property: JsonPropertyName("end")] TimeSpan End);
+
 public sealed record TranscriptSegment
 {
     [JsonConstructor]
@@ -38,6 +43,10 @@ public sealed record TranscriptSegment
 
     [JsonPropertyName("segmentId")]
     public string? SegmentId { get; init; }
+
+    [JsonPropertyName("timedWords")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<TimedWord>? TimedWords { get; init; }
 
     [JsonPropertyName("recoveryPart")]
     public string? RecoveryPart { get; init; }

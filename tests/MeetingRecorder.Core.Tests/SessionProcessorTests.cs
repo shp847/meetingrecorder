@@ -792,7 +792,7 @@ public sealed class SessionProcessorTests
     }
 
     [Fact]
-    public async Task ProcessAsync_Prunes_Raw_Capture_Files_After_Successful_Publish()
+    public async Task ProcessAsync_Retains_Recent_Raw_Capture_Files_After_Successful_Publish()
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -821,6 +821,8 @@ public sealed class SessionProcessorTests
             var microphoneChunkPath = Path.Combine(rawDir, "microphone-chunk-0001.wav");
             await WriteSilentWaveFileAsync(loopbackChunkPath, TimeSpan.FromSeconds(1));
             await WriteSilentWaveFileAsync(microphoneChunkPath, TimeSpan.FromSeconds(1));
+            var loopbackBeforePublish = await File.ReadAllBytesAsync(loopbackChunkPath);
+            var microphoneBeforePublish = await File.ReadAllBytesAsync(microphoneChunkPath);
 
             var updatedManifest = manifest with
             {
@@ -871,14 +873,17 @@ public sealed class SessionProcessorTests
             var finalManifest = await manifestStore.LoadAsync(manifestPath);
 
             Assert.Equal(SessionState.Published, finalManifest.State);
-            Assert.Empty(finalManifest.RawChunkPaths);
-            Assert.Empty(finalManifest.LoopbackCaptureSegments);
-            Assert.Empty(finalManifest.MicrophoneChunkPaths);
-            Assert.Empty(finalManifest.MicrophoneCaptureSegments);
-            Assert.False(File.Exists(loopbackChunkPath));
-            Assert.False(File.Exists(microphoneChunkPath));
+            Assert.Equal([loopbackChunkPath], finalManifest.RawChunkPaths);
+            Assert.Single(finalManifest.LoopbackCaptureSegments);
+            Assert.Equal([microphoneChunkPath], finalManifest.MicrophoneChunkPaths);
+            Assert.Single(finalManifest.MicrophoneCaptureSegments);
+            Assert.True(File.Exists(loopbackChunkPath));
+            Assert.True(File.Exists(microphoneChunkPath));
+            Assert.Equal(loopbackBeforePublish, await File.ReadAllBytesAsync(loopbackChunkPath));
+            Assert.Equal(microphoneBeforePublish, await File.ReadAllBytesAsync(microphoneChunkPath));
             Assert.True(File.Exists(finalManifest.MergedAudioPath));
-            Assert.Equal(Path.GetFullPath(published.AudioPath), Path.GetFullPath(finalManifest.MergedAudioPath!));
+            Assert.StartsWith(Path.GetFullPath(sessionRoot) + Path.DirectorySeparatorChar,
+                Path.GetFullPath(finalManifest.MergedAudioPath!), StringComparison.OrdinalIgnoreCase);
             Assert.True(File.Exists(published.AudioPath));
             Assert.True(File.Exists(published.MarkdownPath));
             Assert.True(File.Exists(published.JsonPath));

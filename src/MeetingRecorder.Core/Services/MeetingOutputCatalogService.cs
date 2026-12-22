@@ -71,6 +71,7 @@ public sealed class MeetingOutputCatalogService
         string targetValue = "", CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        await using var artifactLock = await MeetingArtifactMutationLock.AcquireIfExistingAsync(record.ManifestPath, cancellationToken);
         if (string.IsNullOrWhiteSpace(expectedSnapshot) || GetSpeakerArtifactRevision(record) != expectedSnapshot)
             return new(false, "Meeting data changed. Reload before correcting the selected text.");
         if (string.IsNullOrWhiteSpace(record.JsonPath) || !File.Exists(record.JsonPath) ||
@@ -171,6 +172,7 @@ public sealed class MeetingOutputCatalogService
         string? expectedSpeakerId = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        await using var artifactLock = await MeetingArtifactMutationLock.AcquireIfExistingAsync(record.ManifestPath, cancellationToken);
         if (string.IsNullOrWhiteSpace(expectedSnapshot) ||
             !string.Equals(GetSpeakerArtifactRevision(record), expectedSnapshot, StringComparison.Ordinal))
             return new(false, "Meeting data changed. Reload before editing this passage.");
@@ -254,6 +256,7 @@ public sealed class MeetingOutputCatalogService
         MeetingOutputRecord record, string expectedRevision, SegmentAttributionOverride value, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        await using var artifactLock = await MeetingArtifactMutationLock.AcquireIfExistingAsync(record.ManifestPath, cancellationToken);
         if (string.IsNullOrWhiteSpace(expectedRevision) || !string.Equals(GetSegmentAttributionRevision(record), expectedRevision, StringComparison.Ordinal))
             return new(false, "Meeting speaker data changed. Reload before correcting this paragraph.");
         if (!string.Equals(value.ArtifactRevision, expectedRevision, StringComparison.Ordinal) ||
@@ -338,6 +341,7 @@ public sealed class MeetingOutputCatalogService
         MeetingOutputRecord record, string expectedRevision, string overrideId, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        await using var artifactLock = await MeetingArtifactMutationLock.AcquireIfExistingAsync(record.ManifestPath, cancellationToken);
         if (string.IsNullOrWhiteSpace(expectedRevision) || !string.Equals(GetSegmentAttributionRevision(record), expectedRevision, StringComparison.Ordinal))
             return new(false, "Meeting speaker data changed. Reload before reverting this paragraph correction.");
         if (string.IsNullOrWhiteSpace(overrideId) || string.IsNullOrWhiteSpace(record.JsonPath) || !File.Exists(record.JsonPath) ||
@@ -428,7 +432,8 @@ public sealed class MeetingOutputCatalogService
         cancellationToken.ThrowIfCancellationRequested();
         var pathsByStem = new Dictionary<string, MeetingOutputMutableRecord>(StringComparer.OrdinalIgnoreCase);
         var manifestInfoByStem = LoadManifestInfoByStem(workDir, cancellationToken);
-        var recoveredPortions = GetOwnedRecoveryPortions(audioOutputDir, transcriptOutputDir, manifestInfoByStem, cancellationToken);
+        var recoveredPortions = GetOwnedRecoveryPortions(audioOutputDir, transcriptOutputDir, manifestInfoByStem, cancellationToken,
+            out var recoveryDirectoryStems);
         var fragmentOutputs = FindAccidentalFragmentOutputs(audioOutputDir, workDir, manifestInfoByStem, recoveredPortions, cancellationToken);
         AddArtifacts(pathsByStem, audioOutputDir, cancellationToken, recoveredPortions);
         AddArtifacts(pathsByStem, transcriptOutputDir, cancellationToken, recoveredPortions);
@@ -439,7 +444,7 @@ public sealed class MeetingOutputCatalogService
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 return BuildRecord(record, manifestInfoByStem.TryGetValue(record.Stem, out var manifestInfo) ? manifestInfo : null,
-                    audioOutputDir, transcriptOutputDir, workDir);
+                    audioOutputDir, transcriptOutputDir, workDir, recoveryDirectoryStems.Contains(record.Stem));
             })
             .OrderByDescending(record => record.StartedAtUtc)
             .ThenBy(record => record.Stem, StringComparer.OrdinalIgnoreCase)
@@ -900,6 +905,7 @@ public sealed class MeetingOutputCatalogService
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        await using var artifactLock = await MeetingArtifactMutationLock.AcquireIfExistingAsync(record.ManifestPath, cancellationToken);
         if (string.IsNullOrWhiteSpace(expectedRevision))
         {
             return new SpeakerIdentityTransactionResult(false, "Meeting speaker data needs reload before changes can be applied.");
@@ -1000,6 +1006,7 @@ public sealed class MeetingOutputCatalogService
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        await using var artifactLock = await MeetingArtifactMutationLock.AcquireIfExistingAsync(record.ManifestPath, cancellationToken);
         if (string.IsNullOrWhiteSpace(expectedRevision) ||
             !string.Equals(GetSpeakerArtifactRevision(record), expectedRevision, StringComparison.Ordinal))
         {
@@ -1153,6 +1160,7 @@ public sealed class MeetingOutputCatalogService
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        await using var artifactLock = await MeetingArtifactMutationLock.AcquireIfExistingAsync(record.ManifestPath, cancellationToken);
         if (string.IsNullOrWhiteSpace(expectedRevision) ||
             !string.Equals(GetSpeakerArtifactRevision(record), expectedRevision, StringComparison.Ordinal))
         {
@@ -1489,6 +1497,7 @@ public sealed class MeetingOutputCatalogService
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        foreach (var record in records) MeetingCleanupExecutionService.EnsureSingleAudioArtifact(record);
 
         if (string.IsNullOrWhiteSpace(mergedTitle))
         {
@@ -1567,6 +1576,7 @@ public sealed class MeetingOutputCatalogService
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        MeetingCleanupExecutionService.EnsureSingleAudioArtifact(record);
 
         if (string.IsNullOrWhiteSpace(workDir))
         {
@@ -1660,12 +1670,16 @@ public sealed class MeetingOutputCatalogService
     }
 
     private static HashSet<string> GetOwnedRecoveryPortions(string audioRoot, string transcriptRoot,
-        IReadOnlyDictionary<string, ManifestInfo> manifests, CancellationToken cancellationToken)
+        IReadOnlyDictionary<string, ManifestInfo> manifests, CancellationToken cancellationToken,
+        out HashSet<string> recoveryDirectoryStems)
     {
         var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        recoveryDirectoryStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (stem, manifest) in manifests)
         {
             if (Path.GetFileName(stem) != stem) continue;
+            if (manifest.IsSegmentedCapture)
+                result.Add(Path.GetFullPath(Path.Combine(audioRoot, stem + " recovered portions", "Play recording.m3u")));
             foreach (var part in manifest.RecoveryParts)
             {
                 if (string.IsNullOrWhiteSpace(part.FileName) || Path.GetFileName(part.FileName) != part.FileName) continue;
@@ -1681,18 +1695,22 @@ public sealed class MeetingOutputCatalogService
             const string suffix = " recovered portions";
             if (!name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) continue;
             var stem = name[..^suffix.Length];
+            recoveryDirectoryStems.Add(stem);
             var sidecar = Path.Combine(ArtifactPathBuilder.BuildTranscriptSidecarRoot(transcriptRoot), stem + ".json");
             try
             {
-                if (!File.Exists(sidecar) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(sidecar) ||
+                if (!CloudFileStorageOptimizer.IsLocalContentReadable(sidecar) ||
                     new FileInfo(sidecar).Length > 64L * 1024 * 1024) continue;
                 using var document = JsonDocument.Parse(File.ReadAllText(sidecar));
-                if (!document.RootElement.TryGetProperty("partialAudioRecovery", out var partial) || partial.ValueKind != JsonValueKind.Object ||
-                    !(partial.TryGetProperty("Parts", out var parts) || partial.TryGetProperty("parts", out parts)) || parts.ValueKind != JsonValueKind.Array) continue;
+                if (!TryGetUniqueProperty(document.RootElement, "partialAudioRecovery", out var partial) || partial.ValueKind != JsonValueKind.Object ||
+                    !TryGetUniqueProperty(partial, "Parts", out var parts) || parts.ValueKind != JsonValueKind.Array) continue;
+                if (TryGetUniqueProperty(partial, "IsSegmentedCapture", out var segmented) &&
+                    segmented.ValueKind == JsonValueKind.True)
+                    result.Add(Path.GetFullPath(Path.Combine(directory, "Play recording.m3u")));
                 foreach (var part in parts.EnumerateArray())
                 {
                     if (part.ValueKind != JsonValueKind.Object ||
-                        !(part.TryGetProperty("FileName", out var file) || part.TryGetProperty("fileName", out file)) || file.ValueKind != JsonValueKind.String) continue;
+                        !TryGetUniqueProperty(part, "FileName", out var file) || file.ValueKind != JsonValueKind.String) continue;
                     var filename = file.GetString();
                     if (!string.IsNullOrWhiteSpace(filename) && Path.GetFileName(filename) == filename)
                         result.Add(Path.GetFullPath(Path.Combine(directory, filename)));
@@ -1702,6 +1720,21 @@ public sealed class MeetingOutputCatalogService
             { /* Missing or untrusted metadata cannot hide other recordings. */ }
         }
         return result;
+    }
+
+    private static bool TryGetUniqueProperty(JsonElement element, string name, out JsonElement value)
+    {
+        value = default;
+        if (element.ValueKind != JsonValueKind.Object) return false;
+        var found = false;
+        foreach (var property in element.EnumerateObject())
+        {
+            if (!string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)) continue;
+            if (found) { value = default; return false; }
+            value = property.Value;
+            found = true;
+        }
+        return found;
     }
 
     private static HashSet<string> FindAccidentalFragmentOutputs(string audioRoot, string? workRoot,
@@ -1801,9 +1834,9 @@ public sealed class MeetingOutputCatalogService
     }
 
     private static MeetingOutputRecord BuildRecord(MeetingOutputMutableRecord record, ManifestInfo? manifestInfo,
-        string audioOutputDir, string transcriptOutputDir, string? workDir)
+        string audioOutputDir, string transcriptOutputDir, string? workDir, bool recoveryDirectoryPresent)
     {
-        var jsonMetadata = TryReadJsonMetadata(record.JsonPath);
+        var jsonMetadata = TryReadJsonMetadata(record.JsonPath, recoveryDirectoryPresent);
         var manifestState = ResolveManifestState(record, manifestInfo);
         var recoverySource = ResolveRecoverySource(record, manifestInfo);
         var recoveryInputsWithinRoots = recoverySource is MeetingRecommendationAvailability.Available or MeetingRecommendationAvailability.Partial
@@ -1845,7 +1878,8 @@ public sealed class MeetingOutputCatalogService
                 manifestInfo?.IsPartialRecovery == true || jsonMetadata?.IsPartialRecovery == true,
                 manifestInfo?.HasUsablePriorTranscript == true,
                 jsonMetadata?.TranscriptWithoutAudio == true,
-                jsonMetadata?.TranscriptRecoveryNote);
+                jsonMetadata?.TranscriptRecoveryNote,
+                manifestInfo?.IsSegmentedCapture == true || jsonMetadata?.IsSegmentedCapture == true);
         }
 
         var fallbackTimestamp = record.AudioPath is not null
@@ -1880,7 +1914,8 @@ public sealed class MeetingOutputCatalogService
             manifestInfo?.IsPartialRecovery == true || jsonMetadata?.IsPartialRecovery == true,
             manifestInfo?.HasUsablePriorTranscript == true,
             jsonMetadata?.TranscriptWithoutAudio == true,
-            jsonMetadata?.TranscriptRecoveryNote);
+            jsonMetadata?.TranscriptRecoveryNote,
+            manifestInfo?.IsSegmentedCapture == true || jsonMetadata?.IsSegmentedCapture == true);
     }
 
     private static bool RecoveryInputsWithinRoots(MeetingOutputMutableRecord record, ManifestInfo? manifestInfo,
@@ -1984,7 +2019,8 @@ public sealed class MeetingOutputCatalogService
                     MeetingRecoverySourceInspector.GetProcessorSourcePaths(null, manifest),
                     manifest.PartialAudioRecovery is not null,
                     HasUsablePriorTranscript(manifest, manifestPath, stem, cancellationToken),
-                    manifest.PartialAudioRecovery?.Parts ?? []);
+                    manifest.PartialAudioRecovery?.Parts ?? [],
+                    manifest.PartialAudioRecovery?.IsSegmentedCapture == true);
                 if (!infoByStem.TryGetValue(stem, out var existing) || ShouldReplaceManifestInfo(existing, candidate))
                 {
                     infoByStem[stem] = candidate;
@@ -2138,15 +2174,18 @@ public sealed class MeetingOutputCatalogService
         return words.Length == 0 ? "Session" : string.Join(' ', words);
     }
 
-    private static JsonTranscriptMetadata? TryReadJsonMetadata(string? jsonPath)
+    private static JsonTranscriptMetadata? TryReadJsonMetadata(string? jsonPath, bool recoveryDirectoryPresent)
     {
-        if (string.IsNullOrWhiteSpace(jsonPath) || !File.Exists(jsonPath) || CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(jsonPath))
+        if (string.IsNullOrWhiteSpace(jsonPath) || !File.Exists(jsonPath) ||
+            (recoveryDirectoryPresent ? !CloudFileStorageOptimizer.IsLocalContentReadable(jsonPath) :
+                CloudFileStorageOptimizer.IsCloudPlaceholderOrOffline(jsonPath)))
         {
             return null;
         }
 
         try
         {
+            if (recoveryDirectoryPresent && new FileInfo(jsonPath).Length > 64L * 1024 * 1024) return null;
             var node = JsonNode.Parse(File.ReadAllText(jsonPath)) as JsonObject;
             if (node is null)
             {
@@ -2156,6 +2195,11 @@ public sealed class MeetingOutputCatalogService
             var hasSpeakerLabels = TryGetJsonBoolean(node, "HasSpeakerLabels", "hasSpeakerLabels")
                 ?? TryInferHasSpeakerLabels(node);
             var hasSuspiciousSpeakerLabels = hasSpeakerLabels && HasSuspiciousSpeakerLabelDistribution(node);
+            var recoveryFields = node.Where(property => string.Equals(property.Key, "partialAudioRecovery", StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            var recovery = recoveryFields.Length == 1 ? recoveryFields[0].Value as JsonObject : null;
+            var segmentedFields = recovery?.Where(property => string.Equals(property.Key, "IsSegmentedCapture", StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+            var isSegmented = segmentedFields is { Length: 1 } && segmentedFields[0].Value is JsonValue segmentedValue &&
+                segmentedValue.TryGetValue<bool>(out var segmented) && segmented;
 
             return new JsonTranscriptMetadata(
                 GetJsonString(node, "Title", "title"),
@@ -2166,7 +2210,8 @@ public sealed class MeetingOutputCatalogService
                 hasSpeakerLabels,
                 hasSuspiciousSpeakerLabels,
                 TryReadDetectedAudioSource(node),
-                node["partialAudioRecovery"] is JsonObject,
+                recovery is not null,
+                isSegmented,
                 TryGetJsonBoolean(node, "transcriptWithoutAudio") == true,
                 GetJsonString(node, "transcriptRecoveryNote"));
         }
@@ -3827,7 +3872,8 @@ public sealed class MeetingOutputCatalogService
         string?[] ProcessorSourcePaths,
         bool IsPartialRecovery,
         bool HasUsablePriorTranscript,
-        IReadOnlyList<PartialAudioRecoveryPart> RecoveryParts);
+        IReadOnlyList<PartialAudioRecoveryPart> RecoveryParts,
+        bool IsSegmentedCapture);
 
     private sealed record JsonTranscriptMetadata(
         string? Title,
@@ -3839,6 +3885,7 @@ public sealed class MeetingOutputCatalogService
         bool HasSuspiciousSpeakerLabels,
         DetectedAudioSource? DetectedAudioSource,
         bool IsPartialRecovery,
+        bool IsSegmentedCapture,
         bool TranscriptWithoutAudio,
         string? TranscriptRecoveryNote);
 
@@ -3943,7 +3990,8 @@ public sealed record MeetingOutputRecord(
     bool IsPartialRecovery = false,
     bool HasUsablePriorTranscript = false,
     bool RecoveredTranscriptWithoutAudio = false,
-    string? TranscriptRecoveryNote = null);
+    string? TranscriptRecoveryNote = null,
+    bool IsSegmentedCapture = false);
 
 public sealed record MergedMeetingResult(
     string ManifestPath,

@@ -109,8 +109,10 @@ public sealed class RecordingSessionCoordinatorTests
         }
     }
 
-    [Fact]
-    public async Task StartAsync_Blocks_When_Work_Drive_Has_Insufficient_Free_Space()
+    [Theory]
+    [InlineData(512, "512 MB")]
+    [InlineData(2048, "2.0 GB")]
+    public async Task StartAsync_Blocks_When_Work_Drive_Has_Insufficient_Free_Space(int freeMiB, string freeText)
     {
         var root = Path.Combine(Path.GetTempPath(), $"meeting-low-disk-start-{Guid.NewGuid():N}");
         Directory.CreateDirectory(root);
@@ -124,7 +126,7 @@ public sealed class RecordingSessionCoordinatorTests
                 pathBuilder,
                 logger,
                 static () => new StubWaveIn(),
-                storageAvailabilityProvider: _ => new RecordingStorageAvailability("C:\\", 512L * 1024L * 1024L));
+                storageAvailabilityProvider: _ => new RecordingStorageAvailability("C:\\", freeMiB * 1024L * 1024L));
 
             var exception = await Assert.ThrowsAsync<InsufficientRecordingStorageException>(() =>
                 coordinator.StartAsync(
@@ -135,8 +137,9 @@ public sealed class RecordingSessionCoordinatorTests
 
             Assert.Null(coordinator.ActiveSession);
             Assert.Equal("C:\\", exception.RootPath);
-            Assert.Contains("512 MB free", exception.Message);
-            Assert.Contains("1.0 GB", exception.Message);
+            Assert.Contains($"{freeText} free", exception.Message);
+            Assert.Equal(5L * 1024 * 1024 * 1024, exception.RequiredFreeBytes);
+            Assert.Contains("5.0 GB", exception.Message);
         }
         finally
         {

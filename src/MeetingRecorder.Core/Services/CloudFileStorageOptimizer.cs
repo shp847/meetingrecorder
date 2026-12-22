@@ -5,6 +5,26 @@ internal static class CloudFileStorageOptimizer
     private const FileAttributes WindowsFileAttributePinned = (FileAttributes)0x00080000;
     private const FileAttributes WindowsFileAttributeUnpinned = (FileAttributes)0x00100000;
 
+    internal static bool MayReadLocalContent(FileAttributes attributes, bool fullyLocalCloudPlaceholder) =>
+        TranscriptFirstRetention.IsFullyLocal(attributes) &&
+        ((attributes & FileAttributes.ReparsePoint) == 0 || fullyLocalCloudPlaceholder);
+
+    internal static bool IsLocalContentReadable(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+        try
+        {
+            var attributes = File.GetAttributes(path);
+            if (!TranscriptFirstRetention.IsFullyLocal(attributes)) return false;
+            if (!TranscriptFirstRetention.IsOwnedPath(path)) return false;
+            var placeholder = (attributes & FileAttributes.ReparsePoint) != 0 &&
+                OneDriveAudioRetention.IsFullyLocalPlaceholder(path);
+            return MayReadLocalContent(attributes, placeholder);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        { return false; }
+    }
+
     public static bool IsCloudPlaceholderOrOffline(string path)
     {
         if (string.IsNullOrWhiteSpace(path))

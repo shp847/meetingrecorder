@@ -8,6 +8,41 @@ namespace MeetingRecorder.Core.Tests;
 
 public sealed class MeetingOutputCatalogServiceTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ManifestlessSplitSidecarKeepsPartsInOneMeetingWithLowercaseMetadata(bool uppercaseMetadata)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        using var scope = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
+        var audio = Path.Combine(root, "audio");
+        var transcripts = Path.Combine(root, "transcripts");
+        var sidecars = ArtifactPathBuilder.BuildTranscriptSidecarRoot(transcripts);
+        Directory.CreateDirectory(audio);
+        Directory.CreateDirectory(sidecars);
+        try
+        {
+            var builder = new ArtifactPathBuilder();
+            var stem = builder.BuildFileStem(MeetingPlatform.Manual, DateTimeOffset.UtcNow, "Split fixture");
+            var parts = Path.Combine(audio, stem + " recovered portions");
+            Directory.CreateDirectory(parts);
+            await File.WriteAllTextAsync(Path.Combine(audio, stem + ".wav"), "main");
+            await File.WriteAllTextAsync(Path.Combine(parts, "part-0001.wav"), "part");
+            await File.WriteAllTextAsync(Path.Combine(parts, "Play recording.m3u"), "#EXTM3U\npart-0001.wav\n");
+            await File.WriteAllTextAsync(Path.Combine(transcripts, stem + ".md"), "## Transcript\n");
+            await File.WriteAllTextAsync(Path.Combine(sidecars, stem + ".ready"), "ready");
+            var document = """{"SessionId":"fixture","segments":[{"text":"words"}],"partialAudioRecovery":{"parts":[{"fileName":"part-0001.wav"}],"gaps":[],"isSegmentedCapture":true}}""";
+            if (uppercaseMetadata) document = document.Replace("partialAudioRecovery", "PARTIALAUDIORECOVERY")
+                .Replace("\"parts\"", "\"PARTS\"").Replace("fileName", "FILENAME").Replace("isSegmentedCapture", "ISSEGMENTEDCAPTURE");
+            await File.WriteAllTextAsync(Path.Combine(sidecars, stem + ".json"), document);
+            var record = Assert.Single(new MeetingOutputCatalogService(builder).ListMeetings(audio, transcripts));
+            Assert.True(record.IsPartialRecovery);
+            Assert.True(record.IsSegmentedCapture);
+            Assert.Equal(Path.Combine(audio, stem + ".wav"), record.AudioPath);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     [Fact]
     public async Task ListMeetings_ExcludesOwnedRecoveryPortionsAndTheirAccidentalTranscripts()
     {

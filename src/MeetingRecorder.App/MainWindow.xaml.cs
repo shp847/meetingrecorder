@@ -130,6 +130,7 @@ public partial class MainWindow : Window
     private readonly MeetingsAttendeeBackfillService _meetingsAttendeeBackfillService;
     private readonly MeetingCleanupAutoApplyCacheService _meetingCleanupAutoApplyCacheService;
     private readonly MeetingCleanupWorkLedgerService _meetingCleanupWorkLedgerService;
+    private readonly PublishedSessionCleanupCycle _publishedSessionCleanupCycle;
     private readonly SpeakerReviewClipService _speakerReviewClipService = new();
     private readonly DispatcherTimer _detectionTimer;
     private readonly DispatcherTimer _audioGraphTimer;
@@ -325,6 +326,7 @@ public partial class MainWindow : Window
 
         _pathBuilder = new ArtifactPathBuilder();
         _manifestStore = new SessionManifestStore(_pathBuilder);
+        _publishedSessionCleanupCycle = new PublishedSessionCleanupCycle(_manifestStore);
         _meetingOutputCatalogService = new MeetingOutputCatalogService(_pathBuilder);
         _voiceProfileStore = new VoiceProfileStore(AppDataPaths.GetVoiceProfileStorePath());
         _speakerNameCorrectionService = new SpeakerNameCorrectionService(
@@ -3561,8 +3563,37 @@ public partial class MainWindow : Window
             await TryRunTranscriptOnlyRecoveryAsync();
             await TryResumeStagedPartialRecoveryAsync();
             await TryRunCloudRecoveryCycleAsync();
+            await TryRunPublishedWorkCleanupAsync();
         }
         finally { _backgroundRecoverySequenceInProgress = false; }
+    }
+
+    private async Task TryRunPublishedWorkCleanupAsync()
+    {
+        if (_automaticPreparationCts is not null || IsAutomaticCleanupSchedulerBlocked()) return;
+        var config = _liveConfig.Current;
+        using var preparation = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        _automaticPreparationCts = preparation;
+        bool MayContinue() => !preparation.IsCancellationRequested && !IsShutdownRequested &&
+            !_recordingCoordinator.IsRecording && !_isRecordingTransitionInProgress && !_isUpdateInstallInProgress &&
+            !_automaticRecoveryPending && !_isReconcilingAutomaticRecovery && !_isApplyingSafeMeetingCleanupFixes &&
+            !_isDispatchingPendingMeetingCleanupWork && !IsUserMeetingMaintenanceInProgress() &&
+            ReferenceEquals(_automaticPreparationCts, preparation) && ReferenceEquals(config, _liveConfig.Current) &&
+            config.SmartCleanupEnabled && _processingQueue.GetStatusSnapshot().RunState == ProcessingQueueRunState.Idle;
+        try
+        {
+            if (!MayContinue()) return;
+            var terminal = await _processingQueue.GetTerminalTranscriptSessionsAsync(preparation.Token);
+            var result = await Task.Run(() => _publishedSessionCleanupCycle.RunAsync(config.WorkDir, config.AudioOutputDir,
+                MayContinue, preparation.Token, retentionConfig: config, terminalFailure: meeting => terminal.Contains(meeting.SessionId)), preparation.Token);
+            if (result.SessionsPruned > 0)
+                _logger.Log($"Published work cleanup revisited {result.SessionsPruned} session(s), reclaiming {result.BytesReclaimed} bytes.");
+            if (result.UnpinRequests > 0 || result.CloudDeletionRequests > 0)
+                _logger.Log($"Audio retention requested local eviction for {result.UnpinRequests} file(s) and cloud deletion for {result.CloudDeletionRequests} file(s). OneDrive processes these changes asynchronously; cloud deletion is not confirmed by this request.");
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception exception) { _logger.Log($"Published work cleanup will be checked later: {exception.GetType().Name}."); }
+        finally { if (ReferenceEquals(_automaticPreparationCts, preparation)) _automaticPreparationCts = null; }
     }
 
     private async Task TryRunTranscriptOnlyRecoveryAsync()
@@ -8539,7 +8570,7 @@ public partial class MainWindow : Window
 
             var recoveredPortionsPath = Path.Combine(_liveConfig.Current.AudioOutputDir, row.Source.Stem + " recovered portions");
             detailWindow.SetRecoveredPortionsAvailable(row.Source.IsPartialRecovery && Directory.Exists(recoveredPortionsPath));
-            if (row.Source.IsPartialRecovery)
+            if (row.Source.IsPartialRecovery && !row.Source.IsSegmentedCapture)
                 detailTaskCenter = detailTaskCenter with { Headline = "Incomplete transcript",
                     PrimaryReason = "Some recording portions are unavailable. Times marked with + are relative to the recovered portion." };
             else if (row.Source.RecoveredTranscriptWithoutAudio)
@@ -8553,14 +8584,16 @@ public partial class MainWindow : Window
                     if (!string.IsNullOrWhiteSpace(detailManifest.TranscriptRecoveryNote))
                     {
                         var recoveryReason = detailManifest.TranscriptRecoveryNote;
-                        if (detailManifest.PartialAudioRecovery is { } partial)
+                        if (detailManifest.PartialAudioRecovery is { Gaps.Count: > 0 } partial)
                         {
                             var gaps = partial.Gaps.Select(gap => gap.Start is { } start && gap.End is { } end
                                 ? $"{gap.Track}: {start:hh\\:mm\\:ss}–{end:hh\\:mm\\:ss}"
                                 : $"{gap.Track}: time unknown");
                             recoveryReason += " Missing portions: " + string.Join("; ", gaps) + ".";
                         }
-                        detailTaskCenter = detailTaskCenter with { Headline = detailManifest.PartialAudioRecovery is null ? "Recovered transcript" : "Incomplete transcript", PrimaryReason = recoveryReason };
+                        detailTaskCenter = detailTaskCenter with { Headline = detailManifest.PartialAudioRecovery switch
+                            { { IsSegmentedCapture: true } => "Recording parts", null => "Recovered transcript", _ => "Incomplete transcript" },
+                            PrimaryReason = recoveryReason };
                     }
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or JsonException)
@@ -8696,7 +8729,7 @@ public partial class MainWindow : Window
     {
         if (GetOpenMeetingDetailRow() is { } row)
         {
-            OpenPath(row.Source.AudioPath ?? string.Empty);
+            OpenPath(GetMeetingAudioPlaybackPath(row));
         }
     }
 
@@ -16293,7 +16326,7 @@ public partial class MainWindow : Window
     {
         if (TryGetMeetingRowFromSender(sender) is { } row)
         {
-            OpenPath(row.Source.AudioPath ?? string.Empty);
+            OpenPath(GetMeetingAudioPlaybackPath(row));
         }
     }
 
@@ -16720,8 +16753,20 @@ public partial class MainWindow : Window
     {
         if (MeetingsDataGrid.SelectedItem is MeetingListRow row)
         {
-            OpenPath(row.Source.AudioPath ?? string.Empty);
+            OpenPath(GetMeetingAudioPlaybackPath(row));
         }
+    }
+
+    private string GetMeetingAudioPlaybackPath(MeetingListRow row) =>
+        ResolveMeetingAudioPlaybackPath(row.Source, _liveConfig.Current.AudioOutputDir);
+
+    internal static string ResolveMeetingAudioPlaybackPath(MeetingOutputRecord meeting, string audioOutputDir)
+    {
+        if (meeting.IsSegmentedCapture && Path.GetFileName(meeting.Stem) == meeting.Stem)
+        {
+            return Path.Combine(audioOutputDir, meeting.Stem + " recovered portions", "Play recording.m3u");
+        }
+        return meeting.AudioPath ?? string.Empty;
     }
 
     private void OpenMeetingContainingFolderMenuItem_OnClick(object sender, RoutedEventArgs e)

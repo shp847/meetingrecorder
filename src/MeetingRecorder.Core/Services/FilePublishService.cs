@@ -2,12 +2,44 @@ using MeetingRecorder.Core.Domain;
 using NAudio.Wave;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Security.Cryptography;
 
 namespace MeetingRecorder.Core.Services;
 
 public sealed class FilePublishService
 {
+    internal sealed record AudioPublicationEvidence(string SourceSha256, string PublishedSha256);
     private readonly TranscriptionAudioPreparer _publishedAudioPreparer = new();
+
+    internal async Task<AudioPublicationEvidence> PublishNewAudioWithEvidenceAsync(string sourcePath, string destinationDir,
+        string stem, CancellationToken token)
+    {
+        Directory.CreateDirectory(destinationDir);
+        var destination = Path.Combine(destinationDir, stem + ".wav");
+        var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        await using var source = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true);
+        var sourceHash = Convert.ToHexString(await SHA256.HashDataAsync(source, token));
+        try
+        {
+            await _publishedAudioPreparer.PrepareAsync(sourcePath, temporary, token);
+            using (var reader = new WaveFileReader(temporary))
+                if (reader.WaveFormat.Encoding != WaveFormatEncoding.Pcm || reader.WaveFormat.SampleRate != TranscriptionAudioPreparer.WhisperSampleRate ||
+                    reader.WaveFormat.Channels != TranscriptionAudioPreparer.WhisperChannelCount || reader.WaveFormat.BitsPerSample != TranscriptionAudioPreparer.WhisperBitsPerSample)
+                    throw new IOException("Published audio did not match the expected speech-optimized WAV format.");
+            string expectedPublishedHash;
+            await using (var staged = new FileStream(temporary, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true))
+                expectedPublishedHash = Convert.ToHexString(await SHA256.HashDataAsync(staged, token));
+            File.Move(temporary, destination);
+            await using var published = new FileStream(destination, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, true);
+            var actualPublishedHash = Convert.ToHexString(await SHA256.HashDataAsync(published, token));
+            source.Position = 0;
+            var finalSourceHash = Convert.ToHexString(await SHA256.HashDataAsync(source, token));
+            if (actualPublishedHash != expectedPublishedHash || finalSourceHash != sourceHash)
+                throw new IOException("Audio changed during publication; source evidence was not saved.");
+            return new(sourceHash, actualPublishedHash);
+        }
+        finally { DeleteIfPresent(temporary); }
+    }
 
     public Task<string> PublishAudioAsync(
         string sourceAudioPath,

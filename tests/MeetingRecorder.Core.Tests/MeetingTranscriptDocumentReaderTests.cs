@@ -12,6 +12,17 @@ public sealed class MeetingTranscriptDocumentReaderTests : IDisposable
         Directory.CreateDirectory(_root);
     }
 
+    [Theory]
+    [InlineData(0x00000020, false, true)]
+    [InlineData(0x00080420, true, true)]
+    [InlineData(0x00080420, false, false)]
+    [InlineData(0x00501620, true, false)]
+    [InlineData(0x00040020, false, false)]
+    public void TranscriptContentMayBeReadOnlyWhenLocallyPresent(int attributes, bool fullyLocalCloudPlaceholder, bool expected)
+    {
+        Assert.Equal(expected, CloudFileStorageOptimizer.MayReadLocalContent((FileAttributes)attributes, fullyLocalCloudPlaceholder));
+    }
+
     [Fact]
     public void StructuredProjection_Uses_The_Actual_142_Passages_Instead_Of_The_Merged_Paragraph_Count()
     {

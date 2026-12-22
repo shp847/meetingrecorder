@@ -275,6 +275,27 @@ internal sealed class ProcessingQueueService : IDisposable
                 _reservedManifestPaths.Contains(manifestPath) || _activeItemStatesByManifestPath.ContainsKey(manifestPath);
     }
 
+    internal async Task<IReadOnlySet<string>> GetTerminalTranscriptSessionsAsync(CancellationToken token)
+    {
+        var terminal = new HashSet<string>(StringComparer.Ordinal);
+        if (!await EnsureStagedBacklogWorkLoadedAsync(token)) return terminal;
+        await _stagedBacklogWorkGate.WaitAsync(token);
+        try
+        {
+            foreach (var session in _stagedBacklogWorkItems.GroupBy(item => item.SessionId, StringComparer.Ordinal))
+            {
+                if (session.Any(item => item.SchemaVersion != StagedBacklogWorkItem.CurrentSchemaVersion ||
+                    item.State is StagedBacklogWorkState.Pending or StagedBacklogWorkState.Leased or StagedBacklogWorkState.Running or
+                        StagedBacklogWorkState.Retryable or StagedBacklogWorkState.Blocked)) continue;
+                var latest = session.Where(item => item.Stage is StagedBacklogWorkStage.Transcript or StagedBacklogWorkStage.FullPass)
+                    .MaxBy(item => item.CreatedAtUtc);
+                if (latest?.State == StagedBacklogWorkState.Failed) terminal.Add(session.Key);
+            }
+            return terminal;
+        }
+        finally { _stagedBacklogWorkGate.Release(); }
+    }
+
     public async Task EnqueueAsync(
         string manifestPath,
         ProcessingWorkPriority priority = ProcessingWorkPriority.Normal,
