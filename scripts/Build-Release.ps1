@@ -430,6 +430,46 @@ function Get-DeprecatedReleaseAssetNames {
     )
 }
 
+# Isolate release compiler output only when the caller has not chosen output
+# locations. A locked ownership marker lets later successful releases revisit
+# abandoned output without adopting historical or user-selected directories.
+$managedBuildLock = $null
+$managedBuildRoot = $null
+$managedEnvironment = @{}
+$releaseComplete = $false
+$managedNames = @('UseArtifactsOutput', 'ArtifactsPath', 'MeetingRecorderBuildRoot')
+if (@($managedNames | Where-Object { -not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_, 'Process')) }).Count -eq 0) {
+    $resolvedRepo = [IO.Path]::GetFullPath($repoRoot).TrimEnd('\')
+    $artifactParent = Join-Path $resolvedRepo '.artifacts'
+    $managedParent = Join-Path $artifactParent 'managed-builds'
+    New-Item -ItemType Directory -Path $artifactParent -Force | Out-Null
+    New-Item -ItemType Directory -Path $managedParent -Force | Out-Null
+    foreach ($directory in @($resolvedRepo, $artifactParent, $managedParent)) {
+        $item = Get-Item -LiteralPath $directory -Force
+        if (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Managed release output cannot use redirected directories.'
+        }
+    }
+    $managedId = [guid]::NewGuid().ToString('N')
+    $managedBuildRoot = Join-Path $managedParent $managedId
+    New-Item -ItemType Directory -Path $managedBuildRoot -ErrorAction Stop | Out-Null
+    try {
+        $managedBuildLock = [IO.File]::Open((Join-Path $managedBuildRoot '.active.lock'), [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        @{ version = 1; id = $managedId; kind = 'release-intermediate'; repository = $resolvedRepo } |
+            ConvertTo-Json | Set-Content -LiteralPath (Join-Path $managedBuildRoot '.managed-build.json') -Encoding UTF8
+        foreach ($name in $managedNames) { $managedEnvironment[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
+        [Environment]::SetEnvironmentVariable('UseArtifactsOutput', 'true', 'Process')
+        [Environment]::SetEnvironmentVariable('ArtifactsPath', $managedBuildRoot, 'Process')
+        [Environment]::SetEnvironmentVariable('MeetingRecorderBuildRoot', $managedBuildRoot, 'Process')
+    }
+    catch {
+        if ($null -ne $managedBuildLock) { $managedBuildLock.Dispose() }
+        foreach ($name in $managedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name, $managedEnvironment[$name], 'Process') }
+        throw
+    }
+}
+
+try {
 if (-not $SkipTests.IsPresent) {
     Write-Host "Running the release verification suite..."
     & $testScript -Configuration $Configuration
@@ -513,4 +553,17 @@ if ($UploadToGitHubLatestRelease.IsPresent -or $DryRunGitHubUpload.IsPresent) {
         -Token $resolvedGitHubToken `
         -Assets $localReleaseAssets `
         -DryRun:$DryRunGitHubUpload
+}
+$releaseComplete = $true
+}
+finally {
+    if ($null -ne $managedBuildLock) { $managedBuildLock.Dispose() }
+    foreach ($name in $managedEnvironment.Keys) { [Environment]::SetEnvironmentVariable($name, $managedEnvironment[$name], 'Process') }
+    if ($releaseComplete -and $null -ne $mainZip) {
+        try {
+            & (Join-Path $PSScriptRoot 'Clear-VerifiedManagedBuilds.ps1') -RepositoryRoot $repoRoot `
+                -BundleRoot (Join-Path $repoRoot ".artifacts\publish\$Runtime\MeetingRecorder") -ReleaseZip $mainZip.FullName
+        }
+        catch { Write-Warning "Managed build cleanup deferred: $($_.Exception.Message)" }
+    }
 }

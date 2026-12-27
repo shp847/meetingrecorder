@@ -60,6 +60,7 @@ What it does:
 
 - runs the safe serial build/test flow through `scripts\Test-All.ps1`; each run cleans its own `%USERPROFILE%\.meeting-recorder-test` subdirectory, including long paths, without following reparse points. Later runs reclaim abandoned owned directories after one day.
 - builds the installer assets through `scripts\Build-Installer.ps1`
+- runs portable and installer restore and build steps with one MSBuild worker and node reuse disabled
 - publishes the WPF shell as a loose self-contained apphost plus `MeetingRecorder.App.dll`, `.deps.json`, and `.runtimeconfig.json` when the release is self-contained, while leaving `AppPlatform.Deployment.Cli`, `MeetingRecorder.ProcessingWorker`, scripts, and `MeetingRecorder.product.json` as external bundle assets
 - explicitly sets `UseAppHost=true` for every portable publish, so inherited build properties cannot silently omit required stable apphosts
 - copies the full `MeetingRecorder.ProcessingWorker` publish output into the portable bundle, including `MeetingRecorder.Core.dll` plus the worker `.deps.json` and `.runtimeconfig.json`, so the worker can still publish queued sessions after install/update
@@ -265,8 +266,10 @@ The release assets are written under:
 - `.\.artifacts\installer\win-x64`
 
 That output folder is cleaned on every build so only the current uploadable assets remain.
-.artifacts is generated local build output only: keep it untracked in Git and distribute the packaged assets through GitHub Releases instead of committing publish artifacts to the repo.
+Keep `.artifacts` untracked in Git and distribute packaged assets through GitHub Releases instead of committing publish artifacts to the repo. Historical directories can contain recovery material or unique packages; do not assume they are safe to delete.
 Root-level `ggml-*.bin` model assets are preserved between builds and only recopied locally when their size or timestamp changes.
+
+When no output paths are specified, `Build-Release.ps1` uses a locked, uniquely owned compiler-output directory under `.artifacts\managed-builds`. After a successful release, it revisits unlocked owned directories and removes a bounded number of binary files only when their bytes match both the retained publish bundle and the release ZIP. The bundle integrity and release metadata must also match the ZIP. Unknown files, active builds, caller-selected output locations, historical artifact directories, and `.local-recovery` are not adopted. Interrupted builds are revisited on later successful releases; files that cannot be verified remain for review.
 
 Expected outputs:
 

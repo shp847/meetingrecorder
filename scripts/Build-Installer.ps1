@@ -584,7 +584,9 @@ function Invoke-DotnetBuildMsi {
         "restore",
         $ProjectPath,
         "-p:RestoreIgnoreFailedSources=true",
-        "-p:NuGetAudit=false"
+        "-p:NuGetAudit=false",
+        "-m:1",
+        "-nodeReuse:false"
     )
 
     & dotnet @restoreArgs | Out-Host
@@ -602,6 +604,8 @@ function Invoke-DotnetBuildMsi {
         "-p:GeneratedWixSource=$GeneratedWixSource",
         "-p:RestoreIgnoreFailedSources=true",
         "-p:NuGetAudit=false",
+        "-m:1",
+        "-nodeReuse:false",
         "-o",
         $OutputDirectory
     )

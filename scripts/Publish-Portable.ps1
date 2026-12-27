@@ -105,7 +105,9 @@ function Invoke-DotnetPublish {
         "restore",
         $ProjectPath,
         "-p:RestoreIgnoreFailedSources=true",
-        "-p:NuGetAudit=false"
+        "-p:NuGetAudit=false",
+        "-m:1",
+        "-nodeReuse:false"
     )
 
     if ($selfContained) {
@@ -129,6 +131,8 @@ function Invoke-DotnetPublish {
         "-p:UseAppHost=true",
         "-p:RestoreIgnoreFailedSources=true",
         "-p:NuGetAudit=false",
+        "-m:1",
+        "-nodeReuse:false",
         "-o",
         $PublishOutput
     )
