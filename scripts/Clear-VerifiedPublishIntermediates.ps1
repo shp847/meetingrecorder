@@ -1,8 +1,14 @@
-param([Parameter(Mandatory = $true)][string]$OutputRoot)
+param(
+    [Parameter(Mandatory = $true)][string]$OutputRoot,
+    [string[]]$DependencyRoots
+)
 
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath($OutputRoot).TrimEnd([IO.Path]::DirectorySeparatorChar)
 $bundle = Join-Path $root 'MeetingRecorder'
+if (-not $PSBoundParameters.ContainsKey('DependencyRoots')) {
+    $DependencyRoots = @((Join-Path $env:USERPROFILE '.nuget\packages'), (Join-Path (Split-Path -Parent $PSScriptRoot) 'assets'))
+}
 
 function Get-Sha256([string]$Path) {
     $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
@@ -22,6 +28,24 @@ function Test-ContainedOrdinaryPath([string]$Path, [string]$Boundary) {
         $current = [IO.Path]::GetDirectoryName($current)
         if ([string]::IsNullOrWhiteSpace($current)) { return $false }
     }
+}
+
+function Test-RetainedDependency([IO.FileInfo]$File, [string]$Hash) {
+    if ($File.Extension -ine '.dll') { return $false }
+    foreach ($dependencyRoot in $DependencyRoots) {
+        if (-not (Test-Path -LiteralPath $dependencyRoot -PathType Container) -or
+            -not (Test-ContainedOrdinaryPath $dependencyRoot $dependencyRoot)) { continue }
+        foreach ($candidate in Get-ChildItem -LiteralPath $dependencyRoot -Filter $File.Name -File -Recurse -Force -ErrorAction SilentlyContinue) {
+            if ($candidate.Name -ine $File.Name -or $candidate.Length -ne $File.Length -or
+                -not (Test-ContainedOrdinaryPath $candidate.FullName $dependencyRoot)) { continue }
+            $insideStaging = @('app-temp','cli-temp','worker-temp') | Where-Object {
+                $candidate.FullName.StartsWith((Join-Path $root $_) + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)
+            }
+            if (@($insideStaging).Count -gt 0) { continue }
+            if ((Get-Sha256 $candidate.FullName) -eq $Hash) { return $true }
+        }
+    }
+    return $false
 }
 
 if (-not (Test-ContainedOrdinaryPath $bundle $root)) { throw 'Publish bundle is missing or has a reparse point.' }
@@ -50,10 +74,12 @@ foreach ($name in @('app-temp','cli-temp','worker-temp')) {
     foreach ($file in Get-ChildItem -LiteralPath $staging -File -Recurse -Force) {
         $relative = $file.FullName.Substring($staging.Length + 1)
         $retained = Join-Path $bundle $relative
-        if (-not (Test-Path -LiteralPath $retained -PathType Leaf)) { continue }
-        if (-not (Test-ContainedOrdinaryPath $file.FullName $staging) -or -not (Test-ContainedOrdinaryPath $retained $bundle)) { continue }
-        if ($file.Length -ne (Get-Item -LiteralPath $retained).Length) { continue }
-        if ((Get-Sha256 $file.FullName) -ne (Get-Sha256 $retained)) { continue }
+        if (-not (Test-ContainedOrdinaryPath $file.FullName $staging)) { continue }
+        $hash = Get-Sha256 $file.FullName
+        $inBundle = (Test-Path -LiteralPath $retained -PathType Leaf) -and
+            (Test-ContainedOrdinaryPath $retained $bundle) -and $file.Length -eq (Get-Item -LiteralPath $retained).Length -and
+            $hash -eq (Get-Sha256 $retained)
+        if (-not $inBundle -and -not (Test-RetainedDependency $file $hash)) { continue }
         Remove-Item -LiteralPath $file.FullName -Force
         $removed++
     }

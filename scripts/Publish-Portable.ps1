@@ -36,6 +36,9 @@ function Resolve-ArtifactRoot {
 }
 
 $outputPath = Resolve-ArtifactRoot -CandidatePath $OutputRoot -RepositoryRoot $repoRoot
+New-Item -ItemType Directory -Force -Path $outputPath | Out-Null
+$publishLock = [IO.File]::Open((Join-Path $outputPath '.publish.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+try {
 $appTemp = Join-Path $outputPath "app-temp"
 $cliTemp = Join-Path $outputPath "cli-temp"
 $workerTemp = Join-Path $outputPath "worker-temp"
@@ -414,9 +417,12 @@ function Copy-SherpaDirectMlRuntimeIfAvailable {
     Write-Host "Bundled DirectML speaker-labeling runtime from '$SourceRoot'."
 }
 
-Remove-Item -Recurse -Force $appTemp -ErrorAction SilentlyContinue
-Remove-Item -Recurse -Force $cliTemp -ErrorAction SilentlyContinue
-Remove-Item -Recurse -Force $workerTemp -ErrorAction SilentlyContinue
+if (@(@($appTemp, $cliTemp, $workerTemp) | Where-Object { Test-Path -LiteralPath $_ }).Count -gt 0) {
+    & (Join-Path $PSScriptRoot "Clear-VerifiedPublishIntermediates.ps1") -OutputRoot $outputPath
+    if (@(@($appTemp, $cliTemp, $workerTemp) | Where-Object { Test-Path -LiteralPath $_ }).Count -gt 0) {
+        throw "Previous publish intermediates contain unverified files and were kept for review."
+    }
+}
 Remove-Item -Recurse -Force $finalPath -ErrorAction SilentlyContinue
 
 Invoke-DotnetPublish -ProjectPath (Join-Path $repoRoot "src\MeetingRecorder.App\MeetingRecorder.App.csproj") -PublishOutput $appTemp
@@ -518,3 +524,7 @@ catch {
 }
 
 Write-Host "Portable publish assembled at $finalPath"
+}
+finally {
+    $publishLock.Dispose()
+}

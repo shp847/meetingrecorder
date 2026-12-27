@@ -144,7 +144,7 @@ Size notes:
 - the default release build is `self-contained`, so it bundles the .NET desktop runtime and now ships the WPF shell as a loose apphost plus managed payload files for safer routine in-app updates
 - `-FrameworkDependent` produces a smaller app bundle, but target machines must already have the .NET 8 Desktop Runtime
 - the portable publish step now copies the full worker publish output recursively into the bundle root, so the worker runtimes, `.deps.json`, `.runtimeconfig.json`, and `MeetingRecorder.Core.dll` stay aligned without a brittle whitelist or a nested `runtimes\runtimes` tree
-- after a successful publish, verified duplicate files in `app-temp`, `cli-temp`, and `worker-temp` are removed only when their retained bundle copies match by size and SHA-256; unmatched files and recovery material are kept
+- after a successful publish, duplicate files in `app-temp`, `cli-temp`, and `worker-temp` are removed only when a retained bundle or dependency copy matches by size and SHA-256; unmatched files and recovery material are kept. A later publish verifies leftovers first and stops for review if any remain. A publish lock prevents overlapping runs from cleaning each other's staging files.
 
 If you want the build script to sync the generated assets straight to the current latest GitHub release, set `GITHUB_TOKEN` or `GH_TOKEN` first and then run:
 
