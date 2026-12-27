@@ -27,6 +27,9 @@ public sealed class AutomaticCleanupDiskSpacePolicyTests
     {
         var work = Path.GetTempPath();
         Assert.Equal(TimeSpan.FromMinutes(1), AutomaticCleanupDiskSpacePolicy.MaintenanceCadence(work, _ => 0));
+        Assert.False(AutomaticCleanupDiskSpacePolicy.ShouldPause(work, _ => 30L * 1024 * 1024 * 1024));
+        Assert.Equal(TimeSpan.FromMinutes(1), AutomaticCleanupDiskSpacePolicy.MaintenanceCadence(work, _ => 30L * 1024 * 1024 * 1024));
+        Assert.Equal(TimeSpan.FromMinutes(5), AutomaticCleanupDiskSpacePolicy.MaintenanceCadence(work, _ => 40L * 1024 * 1024 * 1024));
         Assert.Equal(TimeSpan.FromMinutes(5), AutomaticCleanupDiskSpacePolicy.MaintenanceCadence(work, _ => long.MaxValue));
     }
 }

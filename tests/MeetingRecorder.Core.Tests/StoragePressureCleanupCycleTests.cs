@@ -109,7 +109,8 @@ public sealed class StoragePressureCleanupCycleTests
 
     [Theory]
     [InlineData(0L, "session-095")]
-    [InlineData(30L * 1024 * 1024 * 1024, "session-063")]
+    [InlineData(30L * 1024 * 1024 * 1024, "session-095")]
+    [InlineData(40L * 1024 * 1024 * 1024, "session-063")]
     public async Task IdleCycleChecksMoreSessionsUnderDiskPressure(long freeBytes, string expectedLastSession)
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
@@ -129,7 +130,7 @@ public sealed class StoragePressureCleanupCycleTests
             var result = await new PublishedSessionCleanupCycle(store).RunAsync(work, output, () => true, CancellationToken.None,
                 retentionConfig: config, availableFreeBytes: _ => freeBytes);
 
-            Assert.Equal(freeBytes == 0 ? 96 : 64, result.RetentionChecks);
+            Assert.Equal(freeBytes < 40L * 1024 * 1024 * 1024 ? 96 : 64, result.RetentionChecks);
             Assert.Equal(0, result.RetentionCandidates);
 
             using var cursor = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(

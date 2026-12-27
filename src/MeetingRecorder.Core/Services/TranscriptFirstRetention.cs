@@ -7,7 +7,10 @@ namespace MeetingRecorder.Core.Services;
 internal static class TranscriptFirstRetention
 {
     internal const long LowSpaceBytes = 5L * 1024 * 1024 * 1024;
+    // Preserve the 20 GiB recovery reserve while requesting safe local
+    // OneDrive eviction early enough for the sync client to act.
     internal const long PressureEvictionBytes = 20L * 1024 * 1024 * 1024;
+    internal const long EarlyEvictionPressureBytes = 40L * 1024 * 1024 * 1024;
     // Windows can mark partially present files for recall without setting Offline.
     private const FileAttributes RecallOnOpen = (FileAttributes)0x00040000;
     private const FileAttributes RecallOnDataAccess = (FileAttributes)0x00400000;
@@ -25,7 +28,7 @@ internal static class TranscriptFirstRetention
         IReadOnlyList<string> playback, Func<string, long> availableFreeBytes)
     {
         if (!HasExpired(meetingDate, now, 30) || playback.Count == 0 ||
-            availableFreeBytes(playback[0]) >= PressureEvictionBytes) return false;
+            availableFreeBytes(playback[0]) >= EarlyEvictionPressureBytes) return false;
         return playback.All(path => File.Exists(path) &&
             HasExpired(new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero), now, 30));
     }

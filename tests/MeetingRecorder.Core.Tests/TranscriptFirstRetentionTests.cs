@@ -53,7 +53,7 @@ public sealed class TranscriptFirstRetentionTests
                 requested++;
                 return Task.FromResult(1);
             }
-            long Free(string _) => lowSpace ? 0 : 30L * 1024 * 1024 * 1024;
+            long Free(string _) => lowSpace ? 30L * 1024 * 1024 * 1024 : 40L * 1024 * 1024 * 1024;
             PublishedSessionWorkCleanupResult result;
             if (manifestless)
             {

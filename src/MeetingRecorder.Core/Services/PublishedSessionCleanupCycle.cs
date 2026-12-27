@@ -126,7 +126,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
             return PublishedSessionWorkCleanupResult.Empty;
         var root = Path.GetFullPath(workDir);
         var lowSpace = retentionConfig is not null &&
-            (availableFreeBytes?.Invoke(root) ?? new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace) < 20L * 1024 * 1024 * 1024;
+            (availableFreeBytes?.Invoke(root) ?? new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace) < TranscriptFirstRetention.EarlyEvictionPressureBytes;
         if (!string.Equals(root, _workRoot, StringComparison.OrdinalIgnoreCase))
         {
             _workRoot = root;
