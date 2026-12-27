@@ -290,6 +290,8 @@ Protected complete recovery also records hashes for its staged sidecars and publ
 
 Cloud recovery checks Windows cloud-placeholder metadata and network cost before reading. A bounded local cache holds verified copies (128 MiB per file, 1 GiB total). It requires 20 GiB free plus the remaining copy and receipt space on the cache volume, rechecking while copying; insufficient space removes the unfinished copy and defers retry. Each idle cycle stages at most one file and stops when the network is metered or unknown. It never substitutes a cached file whose source observation or content hash has changed. Interrupted merge recovery requires a receipt, matching archived copies, and a missing survivor; a valid survivor, manual archive receipt, changed evidence, or ambiguous lineage prevents restoration.
 
+Idle maintenance checks incomplete-publication receipts and verified transcript coverage before reclaiming staged duplicate WAVs. It holds a per-meeting worker lease, the artifact mutation lock, and the verified source and playback handles; holds and pending mutation journals defer the pass. For cloud-only playback it compares current bytes on an unmetered connection with a 20 GiB reserve plus the file size. Before reading a previously unpinned file, it records a local intent with the file identity; later idle passes restore the unpin after interruption, but preserve a later user pin. Hydration may temporarily consume space, so reported work-file bytes are not a guarantee of immediate net savings.
+
 `manifest.json` is the durable source of truth for:
 
 - session ID

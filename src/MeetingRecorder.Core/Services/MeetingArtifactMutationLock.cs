@@ -5,6 +5,14 @@ namespace MeetingRecorder.Core.Services;
 /// <summary>Coordinates cooperative app and worker edits for one manifest.</summary>
 internal static class MeetingArtifactMutationLock
 {
+    internal static FileStream? TryAcquire(string manifestPath)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(manifestPath);
+        var lockPath = Path.GetFullPath(manifestPath) + ".artifact-lock";
+        try { return new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        catch (IOException) { return null; }
+    }
+
     internal static async Task<FileStream> AcquireAsync(string manifestPath, CancellationToken cancellationToken)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(manifestPath);

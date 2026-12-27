@@ -219,7 +219,7 @@ internal static class TranscriptFirstRetention
             (await File.ReadAllLinesAsync(markdown, token)).Contains($"- Session ID: {sessionId}", StringComparer.Ordinal);
     }
 
-    private static async Task<bool> HasMatchingRecoveryCoverageAsync(string json, PartialAudioRecoveryInfo? expected, CancellationToken token)
+    internal static async Task<bool> HasMatchingRecoveryCoverageAsync(string json, PartialAudioRecoveryInfo? expected, CancellationToken token)
     {
         using var doc = JsonDocument.Parse(await File.ReadAllTextAsync(json, token));
         var root = doc.RootElement;

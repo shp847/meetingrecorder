@@ -240,7 +240,11 @@ internal sealed class ProcessingQueueService : IDisposable
             if (manifest.State is not (SessionState.Queued or SessionState.Failed)) continue;
             try
             {
-                if (await TryRetirePublishedSummaryWorkAsync(manifest, path, cancellationToken)) handled.Add(path);
+                using var lease = await MeetingWorkerLifetimeGuard.WaitAsync(path, cancellationToken)
+                    ?? throw new IOException("Meeting reconciliation cannot acquire its safety lease.");
+                var current = await _manifestStore.LoadAsync(path, cancellationToken);
+                if (current.State is SessionState.Queued or SessionState.Failed &&
+                    await TryRetirePublishedSummaryWorkAsync(current, path, cancellationToken)) handled.Add(path);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -314,6 +318,13 @@ internal sealed class ProcessingQueueService : IDisposable
             queueEntry.TranscriptionStatus.State == StageExecutionState.Succeeded &&
             queueEntry.PublishStatus.State == StageExecutionState.Succeeded)
         {
+            using var lease = await MeetingWorkerLifetimeGuard.WaitAsync(manifestPath, cancellationToken)
+                ?? throw new IOException("Meeting reconciliation cannot acquire its safety lease.");
+            queueEntry = await LoadBackgroundQueueEntryAsync(manifestPath, priority, cancellationToken);
+            if (queueEntry.StagedWork is null &&
+                queueEntry.TranscriptionStatus.State == StageExecutionState.Succeeded &&
+                queueEntry.PublishStatus.State == StageExecutionState.Succeeded)
+            {
             // A published meeting with no remaining supported stage must not
             // fall back to a full transcription just because an old summary
             // request was queued. Explicit transcription/label overrides remain
@@ -336,6 +347,7 @@ internal sealed class ProcessingQueueService : IDisposable
             }
             if (await TryRetirePublishedSummaryWorkAsync(manifest, manifestPath, cancellationToken))
                 return;
+            }
         }
         ProcessingQueueStatusSnapshot? snapshotToPublish = null;
         var shouldSignal = false;
@@ -700,6 +712,15 @@ internal sealed class ProcessingQueueService : IDisposable
         catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested)
         {
         }
+        finally
+        {
+            // StopAsync must not return while an in-flight queue preparation
+            // still owns a meeting lease or can write meeting state.
+            try { await Task.WhenAll(activeTasks); }
+            catch (OperationCanceledException) when (_shutdownCts.IsCancellationRequested) { }
+            catch (Exception exception) when (_shutdownCts.IsCancellationRequested)
+            { _logger.Log($"Ignoring in-flight processing failure during shutdown: {exception.Message}"); }
+        }
     }
 
     private async Task ProcessManifestSafelyAsync(string manifestPath, CancellationToken cancellationToken)
@@ -741,6 +762,11 @@ internal sealed class ProcessingQueueService : IDisposable
         }
 
         manifestPath = selectedManifestPath;
+        // Queue preparation also changes the manifest. Take the same lease
+        // before preparation, then hand it to RunWorkerAsync for release only
+        // after the child is started and processing state is saved.
+        using var preparationLease = await MeetingWorkerLifetimeGuard.WaitAsync(manifestPath, cancellationToken)
+            ?? throw new IOException("Meeting processing cannot acquire its safety lease.");
         var workPriority = GetWorkPriority(manifestPath);
         var stagedWork = GetReservedStagedWork(manifestPath);
         if (stagedWork is not null)
@@ -769,7 +795,8 @@ internal sealed class ProcessingQueueService : IDisposable
                 gpuCapacityCpuConfig?.ConfigPath ?? AppDataPaths.GetConfigPath(),
                 cancellationToken,
                 stagedWork,
-                gpuCapacityCpuConfig?.Config);
+                gpuCapacityCpuConfig?.Config,
+                preparationLease);
         }
         finally
         {
@@ -850,7 +877,8 @@ internal sealed class ProcessingQueueService : IDisposable
         string configPath,
         CancellationToken cancellationToken,
         StagedBacklogWorkItem? stagedWork = null,
-        AppConfig? launchConfigOverride = null)
+        AppConfig? launchConfigOverride = null,
+        MeetingWorkerLifetimeGuard.Lease? initialLease = null)
     {
         await _tempCleanupService.RunRecurringCleanupAsync(cancellationToken);
         var launch = _workerLaunchResolver();
@@ -885,6 +913,10 @@ internal sealed class ProcessingQueueService : IDisposable
             $"Mode={currentConfig.BackgroundProcessingMode}. SpeakerLabelingMode={currentConfig.BackgroundSpeakerLabelingMode}. " +
             $"DiarizationAcceleration={currentConfig.DiarizationAccelerationPreference}. " +
             $"Priority={priority}. TranscriptionThreads={transcriptionThreads}. DiarizationThreads={diarizationThreads}.");
+        // The queue writes the processing state before the child can take its
+        // lifetime lease. Serialize that transition with idle recovery too.
+        using var transitionLease = initialLease ?? await MeetingWorkerLifetimeGuard.WaitAsync(manifestPath, cancellationToken)
+            ?? throw new IOException("Meeting processing cannot acquire its safety lease.");
         var process = _workerProcessFactory.Start(startInfo);
         SetCurrentWorker(process, manifestPath);
 
@@ -893,6 +925,7 @@ internal sealed class ProcessingQueueService : IDisposable
             TryApplyWorkerPriority(process, priority, manifestPath);
             await MarkStagedWorkRunningAsync(stagedWork, cancellationToken);
             await MarkManifestProcessingStartedAsync(manifestPath, cancellationToken);
+            transitionLease.Dispose(); // The worker can now own the lease while it runs.
 
             var standardOutputTask = process.ReadStandardOutputToEndAsync(cancellationToken);
             var standardErrorTask = process.ReadStandardErrorToEndAsync(cancellationToken);

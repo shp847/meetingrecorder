@@ -17,9 +17,9 @@ internal static class OneDriveAudioRetention
                 Environment.GetEnvironmentVariable("OneDriveConsumer")]);
 
     internal static async Task<int> ApplyAsync(IReadOnlyList<string> paths, bool delete, Action checkAdmission,
-        Func<Task>? beforeDelete = null, Action<string>? report = null)
+        Func<Task>? beforeDelete = null, Action<string>? report = null, string? expectedIdentity = null)
     {
-        if (!OperatingSystem.IsWindows() || paths.Count == 0) return 0;
+        if (!OperatingSystem.IsWindows() || paths.Count == 0 || expectedIdentity is not null && paths.Count != 1) return 0;
         var handles = new List<SafeFileHandle>();
         try
         {
@@ -58,6 +58,8 @@ internal static class OneDriveAudioRetention
                     report?.Invoke("not-synced");
                     return 0;
                 }
+                if (expectedIdentity is not null && (!TryGetFileIdentity(handle, out var identity) ||
+                    !string.Equals(identity, expectedIdentity, StringComparison.Ordinal))) return 0;
                 if ((attributes & Pinned) != 0) { report?.Invoke("pinned"); return 0; }
             }
 
@@ -75,6 +77,8 @@ internal static class OneDriveAudioRetention
                 if (!visibility.Available) { report?.Invoke("placeholder-visibility-unavailable"); break; }
                 checkAdmission();
                 if (!IsSynced(handle, out var attributes, report) || (attributes & Pinned) != 0) { report?.Invoke("changed-before-request"); break; }
+                if (expectedIdentity is not null && (!TryGetFileIdentity(handle, out var identity) ||
+                    !string.Equals(identity, expectedIdentity, StringComparison.Ordinal))) break;
                 if (delete)
                 {
                     byte disposition = 1;
@@ -139,10 +143,28 @@ internal static class OneDriveAudioRetention
         using var visibility = CloudPlaceholderVisibility.Enter();
         if (!visibility.Available) return false;
         using var handle = CreateFile(path, 0x80, (uint)(FileShare.ReadWrite | FileShare.Delete), IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
-        if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var info) ||
-            info.FileIndexHigh == 0 && info.FileIndexLow == 0) return false;
+        return TryGetFileIdentity(handle, out identity, requireSingleLink: false);
+    }
+
+    internal static bool TryGetFileIdentity(SafeFileHandle handle, out string identity, bool requireSingleLink = true)
+    {
+        identity = string.Empty;
+        if (handle.IsInvalid || handle.IsClosed || !GetFileInformationByHandle(handle, out var info) ||
+            requireSingleLink && info.NumberOfLinks != 1 || info.FileIndexHigh == 0 && info.FileIndexLow == 0) return false;
         identity = $"{info.VolumeSerialNumber:X8}:{info.FileIndexHigh:X8}{info.FileIndexLow:X8}";
         return true;
+    }
+
+    internal static SafeFileHandle OpenLocalAudioForVerifiedRemoval(string path) =>
+        CreateFile(path, 0x80000000 | 0x10000, (uint)FileShare.Read, IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
+
+    internal static bool RemoveVerifiedLocalAudio(SafeFileHandle handle)
+    {
+        if (!GetFileInformationByHandle(handle, out var info) || info.NumberOfLinks != 1 ||
+            (info.Attributes & (Pinned | (uint)FileAttributes.ReparsePoint)) != 0 ||
+            !TranscriptFirstRetention.IsFullyLocal((FileAttributes)info.Attributes)) return false;
+        byte disposition = 1;
+        return SetFileInformationByHandle(handle, 4, ref disposition, sizeof(byte));
     }
 
     private static bool IsSynced(SafeFileHandle handle, out uint attributes, Action<string>? report = null)

@@ -34,19 +34,7 @@ internal static class BoundedCaptureAudioWriter
         if (samplesPerPart == 0)
             throw new ArgumentOutOfRangeException(nameof(partDuration));
 
-        List<Chunk> system;
-        List<Chunk> microphone;
-        try
-        {
-            system = PlanTrack(manifest.RawChunkPaths, manifest.LoopbackCaptureSegments
-                .Select(segment => new Group(segment.StartedAtUtc, segment.EndedAtUtc, segment.ChunkPaths)).ToArray(), manifest.StartedAtUtc, sessionRoot, token);
-            microphone = PlanTrack(manifest.MicrophoneChunkPaths, manifest.MicrophoneCaptureSegments
-                .Select(segment => new Group(segment.StartedAtUtc, segment.EndedAtUtc, segment.ChunkPaths)).ToArray(), manifest.StartedAtUtc, sessionRoot, token);
-        }
-        catch (InvalidDataException) when (gaps is not null)
-        {
-            (system, microphone) = PlanFromPairedCaptureTimes(manifest, sessionRoot, gaps, token);
-        }
+        var (system, microphone) = PlanCapture(manifest, sessionRoot, gaps, token, token.ThrowIfCancellationRequested);
         var end = Math.Max(system.LastOrDefault()?.End ?? 0, microphone.LastOrDefault()?.End ?? 0);
         if (end == 0)
             throw new InvalidDataException("No readable capture audio is available to split.");
@@ -95,6 +83,35 @@ internal static class BoundedCaptureAudioWriter
         }
     }
 
+    internal static IReadOnlyList<PartialAudioRecoveryGap> InspectGaps(MeetingSessionManifest manifest, string sessionRoot,
+        CancellationToken token, Action checkAdmission)
+    {
+        var gaps = new List<PartialAudioRecoveryGap>();
+        var (system, microphone) = PlanCapture(manifest, sessionRoot, gaps, token, checkAdmission);
+        if (system.Count == 0 && microphone.Count == 0)
+            throw new InvalidDataException("No readable capture audio is available.");
+        BuildRanges(system.Concat(microphone), gaps);
+        return gaps;
+    }
+
+    private static (List<Chunk> System, List<Chunk> Microphone) PlanCapture(MeetingSessionManifest manifest,
+        string sessionRoot, List<PartialAudioRecoveryGap>? gaps, CancellationToken token, Action checkAdmission)
+    {
+        try
+        {
+            var system = PlanTrack(manifest.RawChunkPaths, manifest.LoopbackCaptureSegments
+                .Select(segment => new Group(segment.StartedAtUtc, segment.EndedAtUtc, segment.ChunkPaths)).ToArray(), manifest.StartedAtUtc, sessionRoot, checkAdmission);
+            var microphone = PlanTrack(manifest.MicrophoneChunkPaths, manifest.MicrophoneCaptureSegments
+                .Select(segment => new Group(segment.StartedAtUtc, segment.EndedAtUtc, segment.ChunkPaths)).ToArray(), manifest.StartedAtUtc, sessionRoot, checkAdmission);
+            return (system, microphone);
+        }
+        catch (InvalidDataException) when (gaps is not null)
+        {
+            token.ThrowIfCancellationRequested();
+            return PlanFromPairedCaptureTimes(manifest, sessionRoot, gaps, checkAdmission);
+        }
+    }
+
     private static List<(long Start, long End)> BuildRanges(IEnumerable<Chunk> chunks, List<PartialAudioRecoveryGap>? gaps)
     {
         var ranges = new List<(long Start, long End)>();
@@ -113,7 +130,7 @@ internal static class BoundedCaptureAudioWriter
     }
 
     private static (List<Chunk> System, List<Chunk> Microphone) PlanFromPairedCaptureTimes(MeetingSessionManifest manifest,
-        string root, List<PartialAudioRecoveryGap> gaps, CancellationToken token)
+        string root, List<PartialAudioRecoveryGap> gaps, Action checkAdmission)
     {
         if (manifest.EndedAtUtc is not { } sessionEnd || manifest.LoopbackCaptureSegments.Count != 1 ||
             manifest.MicrophoneCaptureSegments.Count != 1 || manifest.RawChunkPaths.Count == 0 ||
@@ -127,7 +144,7 @@ internal static class BoundedCaptureAudioWriter
         var priorStart = DateTimeOffset.MinValue;
         for (var index = 0; index < manifest.RawChunkPaths.Count; index++)
         {
-            token.ThrowIfCancellationRequested();
+            checkAdmission();
             var systemInfo = CaptureFile(manifest.RawChunkPaths[index], root);
             var micInfo = CaptureFile(manifest.MicrophoneChunkPaths[index], root);
             var start = new DateTimeOffset(micInfo.CreationTimeUtc);
@@ -176,7 +193,7 @@ internal static class BoundedCaptureAudioWriter
     }
 
     private static List<Chunk> PlanTrack(IReadOnlyList<string> paths, Group[] groups, DateTimeOffset sessionStart,
-        string root, CancellationToken token)
+        string root, Action checkAdmission)
     {
         if (groups.Length == 0)
             groups = [new Group(sessionStart, null, paths)];
@@ -192,7 +209,7 @@ internal static class BoundedCaptureAudioWriter
                 throw new InvalidDataException("Capture audio groups overlap or have invalid start times.");
             foreach (var path in group.Paths)
             {
-                token.ThrowIfCancellationRequested();
+                checkAdmission();
                 var file = CaptureFile(path, root);
                 var inspected = inspector.Inspect(path);
                 using var wave = new WaveFileReader(path);

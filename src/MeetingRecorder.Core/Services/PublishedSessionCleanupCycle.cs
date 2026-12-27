@@ -121,6 +121,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         if (start < 0) start = 0;
         var count = Math.Min(lowSpace && maximumSessions == 16 ? 128 : maximumSessions, sessions.Length);
         var pruned = 0; long bytes = 0; var unpin = manifestlessUnpin; var expired = manifestlessExpired;
+        var restored = 0;
         var sessionBudget = Stopwatch.StartNew();
         for (var i = 0; i < count; i++)
         {
@@ -135,6 +136,11 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     if (retentionConfig is not null)
                     {
                         checks++;
+                        var recovery = await PublishedPartialRecoveryMaintenance.RunAsync(store, manifestPath,
+                            retentionConfig, mayContinue, cancellationToken);
+                        pruned += recovery.SessionsPruned;
+                        bytes += recovery.BytesReclaimed;
+                        restored += recovery.PartialRecoveryArtifactsRestored;
                         var retained = await TranscriptFirstRetention.RunAsync(store, manifestPath, retentionConfig, mayContinue,
                             terminalFailure ?? (_ => false), cancellationToken, cloudDecision: cloudDecision);
                         pruned += retained.SessionsPruned;
@@ -156,7 +162,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
             _lastSession = session;
             SaveCursor(root);
         }
-        return new(pruned, bytes) { UnpinRequests = unpin, CloudDeletionRequests = expired, RetentionChecks = checks, RetentionCandidates = candidates, RetentionErrors = errors };
+        return new(pruned, bytes) { UnpinRequests = unpin, CloudDeletionRequests = expired, RetentionChecks = checks,
+            RetentionCandidates = candidates, RetentionErrors = errors, PartialRecoveryArtifactsRestored = restored };
     }
 
     private static string CursorPath(string root) => Path.Combine(root, ".published-cleanup-cursor.json");

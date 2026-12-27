@@ -60,6 +60,16 @@ internal static class Program
             return 1;
         }
 
+        // Hold the same per-meeting lease as recovery maintenance throughout
+        // processing. A busy lease is transient; keep waiting until the owner
+        // finishes instead of recording a spurious processing failure.
+        using var meetingLease = await MeetingWorkerLifetimeGuard.WaitAsync(manifestPath, CancellationToken.None);
+        if (meetingLease is null)
+        {
+            Console.Error.WriteLine("Meeting processing cannot acquire its safety lease.");
+            return 2;
+        }
+
         var resolvedConfigPath = string.IsNullOrWhiteSpace(configPath)
             ? AppDataPaths.GetConfigPath()
             : configPath;

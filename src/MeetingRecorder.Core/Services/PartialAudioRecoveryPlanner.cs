@@ -13,10 +13,14 @@ internal static class PartialAudioRecoveryPlanner
         public bool HasPartialAudio => Spans.Count > 0 && Gaps.Count > 0;
     }
 
-    public static Plan Scan(MeetingSessionManifest manifest, string sessionRoot)
+    public static Plan Scan(MeetingSessionManifest manifest, string sessionRoot) =>
+        Scan(manifest, sessionRoot, checkAdmission: null, resolveCachedInputs: true);
+
+    internal static Plan Scan(MeetingSessionManifest manifest, string sessionRoot, Action? checkAdmission,
+        bool resolveCachedInputs)
     {
         ArgumentNullException.ThrowIfNull(manifest);
-        manifest = new CloudRecoveryCopyCache().ResolveInputs(manifest);
+        if (resolveCachedInputs) manifest = new CloudRecoveryCopyCache().ResolveInputs(manifest);
         var spans = new List<Span>();
         var gaps = new List<Gap>();
         var loopbackGroups = manifest.LoopbackCaptureSegments.Select(segment =>
@@ -42,18 +46,26 @@ internal static class PartialAudioRecoveryPlanner
                     ? start - manifest.StartedAtUtc : null;
                 for (var i = 0; i < group.Paths.Count; i++, index++)
                 {
+                    checkAdmission?.Invoke();
                     var path = group.Paths[i];
                     var cacheRoot = CloudRecoveryCopyCache.GetDefaultRoot();
                     var withinSession = MeetingRecoverySourceInspector.InputsWithinRoots([path], [sessionRoot]) &&
                         MeetingRecoverySourceInspector.HasNoReparseAncestors(path, sessionRoot);
-                    var withinCache = MeetingRecoverySourceInspector.InputsWithinRoots([path], [cacheRoot]) &&
+                    var withinCache = resolveCachedInputs && MeetingRecoverySourceInspector.InputsWithinRoots([path], [cacheRoot]) &&
                         MeetingRecoverySourceInspector.HasNoReparseAncestors(path, cacheRoot);
                     var availability = withinSession || withinCache
                         ? MeetingRecoverySourceInspector.InspectPaths([path]) : MeetingRecommendationAvailability.Unknown;
                     TimeSpan? duration = null;
                     if (availability == MeetingRecommendationAvailability.Available)
                     {
-                        try { using var wave = new WaveFileReader(path); duration = wave.TotalTime; }
+                        try
+                        {
+                            using var wave = new WaveFileReader(path);
+                            if (wave.Length > 0 && wave.WaveFormat.BlockAlign > 0 &&
+                                wave.Length % wave.WaveFormat.BlockAlign == 0 && wave.Length <= new FileInfo(path).Length - 44)
+                                duration = wave.TotalTime;
+                            else availability = MeetingRecommendationAvailability.Unknown;
+                        }
                         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or FormatException or ArgumentException)
                         { availability = MeetingRecommendationAvailability.Unknown; }
                     }

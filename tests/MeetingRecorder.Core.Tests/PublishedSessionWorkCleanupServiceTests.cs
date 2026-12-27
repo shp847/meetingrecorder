@@ -1,4 +1,5 @@
 using MeetingRecorder.Core.Domain;
+using MeetingRecorder.Core.Configuration;
 using MeetingRecorder.Core.Services;
 using NAudio.Wave;
 
@@ -6,6 +7,30 @@ namespace MeetingRecorder.Core.Tests;
 
 public sealed class PublishedSessionWorkCleanupServiceTests
 {
+    [Fact]
+    public async Task PendingCloudIntentProtectsWorkUntilRestored()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            var store = new SessionManifestStore(new ArtifactPathBuilder());
+            var work = Path.Combine(root, "work"); var output = Path.Combine(root, "audio");
+            Directory.CreateDirectory(work); Directory.CreateDirectory(output);
+            var path = await CreateSessionAsync(store, work, output, "Pending", SessionState.Published, true);
+            var session = Path.GetDirectoryName(path)!;
+            var marker = Path.Combine(session, "processing", "cloud-comparison-unpin.json");
+            Directory.CreateDirectory(Path.GetDirectoryName(marker)!);
+            await File.WriteAllTextAsync(marker, "pending");
+            var before = await store.LoadAsync(path);
+            var result = await PublishedSessionWorkCleanupService.PrunePublishedSessionAsync(store, path, output);
+            Assert.Equal(0, result.BytesReclaimed);
+            Assert.True(File.Exists(marker));
+            Assert.True(File.Exists(Assert.Single(before.RawChunkPaths)));
+            Assert.True(File.Exists(before.MergedAudioPath));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task IdleCycleKeepsWorkAudioWhenExplicitlyProtected()
     {
