@@ -11,17 +11,21 @@ internal sealed class CloudRecoveryCopyCache
 {
     internal const long MaximumFileBytes = 128L * 1024 * 1024;
     internal const long MaximumCacheBytes = 1024L * 1024 * 1024;
-    private const long MinimumFreeBytes = 1024L * 1024 * 1024;
+    private const long MinimumFreeBytes = TranscriptFirstRetention.PressureEvictionBytes;
+    private const long ReceiptReserve = 64 * 1024;
     private readonly string _root;
     private readonly Func<string, RecoveryFileObservation> _observe;
     private readonly Func<bool> _unmetered;
+    private readonly Func<string, long> _availableFreeBytes;
     private sealed record Receipt(int Version, string SessionId, string Source, long Length, long LastWriteTicks, string Sha256);
 
-    public CloudRecoveryCopyCache(string? root = null, Func<string, RecoveryFileObservation>? observe = null, Func<bool>? unmetered = null)
+    public CloudRecoveryCopyCache(string? root = null, Func<string, RecoveryFileObservation>? observe = null, Func<bool>? unmetered = null,
+        Func<string, long>? availableFreeBytes = null)
     {
         _root = Path.GetFullPath(root ?? GetDefaultRoot());
         _observe = observe ?? CloudRecoveryEnvironment.Observe;
         _unmetered = unmetered ?? CloudRecoveryEnvironment.IsConfirmedUnmetered;
+        _availableFreeBytes = availableFreeBytes ?? (drive => new DriveInfo(drive).AvailableFreeSpace);
     }
 
     internal static string GetDefaultRoot() => Path.Combine(AppDataPaths.GetManagedAppRootForCurrentContext(), "recovery-cache");
@@ -80,10 +84,10 @@ internal sealed class CloudRecoveryCopyCache
             AttributesToSkip = FileAttributes.ReparsePoint | FileAttributes.Offline, IgnoreInaccessible = true })
             .Sum(path => new FileInfo(path).Length);
         var drive = Path.GetPathRoot(_root);
-        const long receiptReserve = 64 * 1024;
-        if (used > MaximumCacheBytes - observation.Length - receiptReserve || string.IsNullOrWhiteSpace(drive) ||
+        if (used > MaximumCacheBytes - observation.Length - ReceiptReserve || string.IsNullOrWhiteSpace(drive) ||
             new DriveInfo(drive).DriveType != DriveType.Fixed ||
-            new DriveInfo(drive).AvailableFreeSpace < MinimumFreeBytes + observation.Length) return false;
+            _availableFreeBytes(drive) < MinimumFreeBytes + observation.Length + ReceiptReserve) return false;
+        bool HasSpace(long remaining) => _availableFreeBytes(drive) >= MinimumFreeBytes + remaining + ReceiptReserve;
         var (copy, receiptPath) = Paths(sessionId, source, observation);
         Directory.CreateDirectory(Path.GetDirectoryName(copy)!);
         if (!MeetingRecoverySourceInspector.HasNoReparseAncestors(copy, drive)) return false;
@@ -110,16 +114,17 @@ internal sealed class CloudRecoveryCopyCache
                 while (true)
                 {
                     networkGuard.Token.ThrowIfCancellationRequested();
-                    if (!_unmetered()) return false;
+                    if (!_unmetered() || !HasSpace(observation.Length - total)) return false;
                     var read = await input.ReadAsync(buffer, networkGuard.Token);
                     if (read == 0) break;
                     total += read;
                     if (total > observation.Length) return false;
                     await output.WriteAsync(buffer.AsMemory(0, read), networkGuard.Token);
+                    if (!HasSpace(observation.Length - total)) return false;
                 }
             }
             var after = _observe(source);
-            if (!_unmetered() || total != observation.Length || after.Length != observation.Length ||
+            if (!_unmetered() || !HasSpace(0) || total != observation.Length || after.Length != observation.Length ||
                 after.LastWriteUtc != observation.LastWriteUtc ||
                 after.Kind is not (RecoveryFileKind.OfflineCloud or RecoveryFileKind.HydratedCloud)) return false;
             string hash;
@@ -129,6 +134,7 @@ internal sealed class CloudRecoveryCopyCache
             var tempReceipt = receiptPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {
+                if (!HasSpace(0)) return false;
                 await File.WriteAllTextAsync(tempReceipt, JsonSerializer.Serialize(receipt), networkGuard.Token);
                 File.Move(temp, copy);
                 try { File.Move(tempReceipt, receiptPath); }

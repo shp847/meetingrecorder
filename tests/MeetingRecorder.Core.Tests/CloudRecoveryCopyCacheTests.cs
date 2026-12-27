@@ -31,6 +31,32 @@ public sealed class CloudRecoveryCopyCacheTests : IDisposable
     }
 
     [Fact]
+    public async Task RespectsReserveBeforeAndDuringCopyAndRetriesAfterSpaceRecovers()
+    {
+        Directory.CreateDirectory(_root);
+        var source = Path.Combine(_root, "reserve.wav");
+        await File.WriteAllBytesAsync(source, new byte[2 * 1024 * 1024]);
+        var file = new FileInfo(source);
+        var root = Path.Combine(_root, "reserve-cache");
+        var available = TranscriptFirstRetention.PressureEvictionBytes + file.Length + 64 * 1024 - 1;
+        var checks = 0;
+        var interrupt = false;
+        var cache = new CloudRecoveryCopyCache(root,
+            _ => new(RecoveryFileKind.OfflineCloud, file.Length, file.LastWriteTimeUtc), () => true,
+            _ => interrupt && ++checks >= 3 ? 0 : available);
+
+        Assert.False(await cache.TryStageAsync("session", source, CancellationToken.None));
+        Assert.Empty(Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories));
+        available++;
+        interrupt = true;
+        Assert.False(await cache.TryStageAsync("session", source, CancellationToken.None));
+        Assert.Empty(Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories));
+        interrupt = false;
+        Assert.True(await cache.TryStageAsync("session", source, CancellationToken.None));
+        Assert.NotNull(cache.Resolve("session", source));
+    }
+
+    [Fact]
     public async Task RefusesLargeFilesAndStopsWhenNetworkCostChanges()
     {
         Directory.CreateDirectory(_root);
