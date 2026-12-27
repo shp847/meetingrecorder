@@ -35,7 +35,13 @@ internal static class OneDriveAudioRetention
                     (uint)FileShare.Read, IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
                 handles.Add(handle);
                 if (handle.IsInvalid) { report?.Invoke($"open-error-{Marshal.GetLastWin32Error()}"); return 0; }
-                if (!IsSynced(handle, out var attributes, report)) { report?.Invoke("not-synced"); return 0; }
+                if (!IsSynced(handle, out var attributes, report))
+                {
+                    if (report is not null && GetFileInformationByHandle(handle, out var sample))
+                        report($"not-synced-sample-bytes-{((long)sample.FileSizeHigh << 32) | sample.FileSizeLow}");
+                    report?.Invoke("not-synced");
+                    return 0;
+                }
                 if ((attributes & Pinned) != 0) { report?.Invoke("pinned"); return 0; }
             }
 

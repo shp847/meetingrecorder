@@ -3585,7 +3585,12 @@ public partial class MainWindow : Window
             if (!MayContinue()) return;
             var terminal = await _processingQueue.GetTerminalTranscriptSessionsAsync(preparation.Token);
             var cloudOutcomes = new Dictionary<string, int>(StringComparer.Ordinal);
-            void ReportCloudDecision(string outcome) => cloudOutcomes[outcome] = cloudOutcomes.GetValueOrDefault(outcome) + 1;
+            void ReportCloudDecision(string outcome)
+            {
+                if (outcome.StartsWith("not-synced-sample-bytes-", StringComparison.Ordinal) &&
+                    cloudOutcomes.Keys.Any(key => key.StartsWith("not-synced-sample-bytes-", StringComparison.Ordinal))) return;
+                cloudOutcomes[outcome] = cloudOutcomes.GetValueOrDefault(outcome) + 1;
+            }
             var result = await Task.Run(() => _publishedSessionCleanupCycle.RunAsync(config.WorkDir, config.AudioOutputDir,
                 MayContinue, preparation.Token, retentionConfig: config, terminalFailure: meeting => terminal.Contains(meeting.SessionId),
                 cloudDecision: ReportCloudDecision), preparation.Token);

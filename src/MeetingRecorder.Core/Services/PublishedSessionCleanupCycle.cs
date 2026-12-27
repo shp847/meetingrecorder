@@ -180,15 +180,22 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
     private void SaveCursor(string root)
     {
         var path = CursorPath(root);
-        var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
+        for (var attempt = 0; attempt < 3; attempt++)
         {
-            if (!TranscriptFirstRetention.IsOwnedPath(path) || !TranscriptFirstRetention.IsOwnedPath(temporary)) return;
-            File.WriteAllText(temporary, JsonSerializer.Serialize(new Cursor(
-                _lastSession is null ? null : Path.GetFileName(_lastSession), _lastManifestlessStem, _manifestlessPressure, _sessionPressure)));
-            File.Move(temporary, path, true);
+            var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                if (!TranscriptFirstRetention.IsOwnedPath(path) || !TranscriptFirstRetention.IsOwnedPath(temporary)) return;
+                File.WriteAllText(temporary, JsonSerializer.Serialize(new Cursor(
+                    _lastSession is null ? null : Path.GetFileName(_lastSession), _lastManifestlessStem, _manifestlessPressure, _sessionPressure)));
+                File.Move(temporary, path, true);
+                return;
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException)
+            {
+                if (attempt < 2) Thread.Sleep(attempt == 0 ? 25 : 75);
+            }
+            finally { try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException) { }
-        finally { try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
 }
