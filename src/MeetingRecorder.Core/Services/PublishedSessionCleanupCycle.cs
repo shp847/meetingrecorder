@@ -51,7 +51,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
     internal async Task<PublishedSessionWorkCleanupResult> RunAsync(string workDir, string outputDir,
         Func<bool> mayContinue, CancellationToken cancellationToken, int maximumSessions = 16,
         AppConfig? retentionConfig = null, Func<MeetingSessionManifest, bool>? terminalFailure = null,
-        Func<string, long>? availableFreeBytes = null)
+        Func<string, long>? availableFreeBytes = null, Action<string>? cloudDecision = null)
     {
         ArgumentNullException.ThrowIfNull(mayContinue);
         if (maximumSessions <= 0) throw new ArgumentOutOfRangeException(nameof(maximumSessions));
@@ -97,7 +97,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     try
                     {
                         checks++;
-                        var result = await ManifestlessAudioRetention.RunAsync(record, retentionConfig, mayContinue, cancellationToken);
+                        var result = await ManifestlessAudioRetention.RunAsync(record, retentionConfig, mayContinue, cancellationToken,
+                            cloudDecision: cloudDecision);
                         manifestlessUnpin += result.UnpinRequests;
                         manifestlessExpired += result.CloudDeletionRequests;
                         candidates += result.RetentionCandidates;
@@ -135,7 +136,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     {
                         checks++;
                         var retained = await TranscriptFirstRetention.RunAsync(store, manifestPath, retentionConfig, mayContinue,
-                            terminalFailure ?? (_ => false), cancellationToken);
+                            terminalFailure ?? (_ => false), cancellationToken, cloudDecision: cloudDecision);
                         pruned += retained.SessionsPruned;
                         bytes += retained.BytesReclaimed;
                         unpin += retained.UnpinRequests;

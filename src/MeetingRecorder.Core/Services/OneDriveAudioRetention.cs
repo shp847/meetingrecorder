@@ -17,7 +17,7 @@ internal static class OneDriveAudioRetention
                 Environment.GetEnvironmentVariable("OneDriveConsumer")]);
 
     internal static async Task<int> ApplyAsync(IReadOnlyList<string> paths, bool delete, Action checkAdmission,
-        Func<Task>? beforeDelete = null)
+        Func<Task>? beforeDelete = null, Action<string>? report = null)
     {
         if (!OperatingSystem.IsWindows() || paths.Count == 0) return 0;
         var handles = new List<SafeFileHandle>();
@@ -26,7 +26,7 @@ internal static class OneDriveAudioRetention
             foreach (var path in paths)
             {
                 checkAdmission();
-                if (!IsUnderConfiguredRoot(path)) return 0;
+                if (!IsUnderConfiguredRoot(path)) { report?.Invoke("outside-onedrive"); return 0; }
                 const uint readAttributes = 0x80;
                 const uint writeAttributes = 0x100;
                 const uint deleteAccess = 0x10000;
@@ -34,7 +34,9 @@ internal static class OneDriveAudioRetention
                 var handle = CreateFile(path, readAttributes | (delete ? deleteAccess : writeAttributes),
                     (uint)FileShare.Read, IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
                 handles.Add(handle);
-                if (handle.IsInvalid || !IsSynced(handle, out var attributes) || (attributes & Pinned) != 0) return 0;
+                if (handle.IsInvalid) { report?.Invoke($"open-error-{Marshal.GetLastWin32Error()}"); return 0; }
+                if (!IsSynced(handle, out var attributes)) { report?.Invoke("not-synced"); return 0; }
+                if ((attributes & Pinned) != 0) { report?.Invoke("pinned"); return 0; }
             }
 
             // Persist the receipt while every validated audio handle is held.
@@ -48,23 +50,26 @@ internal static class OneDriveAudioRetention
             foreach (var handle in handles)
             {
                 checkAdmission();
-                if (!IsSynced(handle, out var attributes) || (attributes & Pinned) != 0) break;
+                if (!IsSynced(handle, out var attributes) || (attributes & Pinned) != 0) { report?.Invoke("changed-before-request"); break; }
                 if (delete)
                 {
                     byte disposition = 1;
-                    if (!SetFileInformationByHandle(handle, 4, ref disposition, sizeof(byte))) break;
+                    if (!SetFileInformationByHandle(handle, 4, ref disposition, sizeof(byte))) { report?.Invoke($"delete-error-{Marshal.GetLastWin32Error()}"); break; }
                 }
                 else
                 {
-                    if ((attributes & Unpinned) != 0) continue;
-                    if (CfSetPinState(handle, 2, 0, IntPtr.Zero) != 0) break;
+                    if ((attributes & Unpinned) != 0) { report?.Invoke("already-unpinned"); continue; }
+                    var status = CfSetPinState(handle, 2, 0, IntPtr.Zero);
+                    if (status != 0) { report?.Invoke($"unpin-error-0x{unchecked((uint)status):X8}"); break; }
                 }
                 changed++;
+                report?.Invoke(delete ? "delete-requested" : "unpin-requested");
             }
             return changed;
         }
         catch (Exception exception) when (exception is EntryPointNotFoundException or DllNotFoundException)
         {
+            report?.Invoke("cloud-api-unavailable");
             return 0;
         }
         finally

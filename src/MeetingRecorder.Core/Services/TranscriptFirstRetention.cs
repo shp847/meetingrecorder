@@ -34,10 +34,11 @@ internal static class TranscriptFirstRetention
         AppConfig config, Func<bool> mayContinue, Func<MeetingSessionManifest, bool> terminalFailure,
         CancellationToken token, Func<string, long>? availableFreeBytes = null,
         Func<string, bool>? isOneDrive = null,
-        Func<IReadOnlyList<string>, bool, Action, Func<Task>?, Task<int>>? applyCloud = null)
+        Func<IReadOnlyList<string>, bool, Action, Func<Task>?, Task<int>>? applyCloud = null,
+        Action<string>? cloudDecision = null)
     {
         isOneDrive ??= OneDriveAudioRetention.IsUnderConfiguredRoot;
-        applyCloud ??= OneDriveAudioRetention.ApplyAsync;
+        applyCloud ??= (paths, delete, check, beforeDelete) => OneDriveAudioRetention.ApplyAsync(paths, delete, check, beforeDelete, cloudDecision);
         var sessionRoot = Path.GetDirectoryName(manifestPath)!;
         if (!File.Exists(manifestPath) || new FileInfo(manifestPath).LinkTarget is not null || !mayContinue())
             return PublishedSessionWorkCleanupResult.Empty;

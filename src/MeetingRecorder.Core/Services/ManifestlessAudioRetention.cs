@@ -39,10 +39,10 @@ internal static class ManifestlessAudioRetention
     internal static async Task<PublishedSessionWorkCleanupResult> RunAsync(MeetingOutputRecord meeting, AppConfig config,
         Func<bool> mayContinue, CancellationToken token, Func<string, bool>? isOneDrive = null,
         Func<IReadOnlyList<string>, bool, Action, Func<Task>?, Task<int>>? applyCloud = null,
-        Func<string, long>? availableFreeBytes = null)
+        Func<string, long>? availableFreeBytes = null, Action<string>? cloudDecision = null)
     {
         isOneDrive ??= OneDriveAudioRetention.IsUnderConfiguredRoot;
-        applyCloud ??= OneDriveAudioRetention.ApplyAsync;
+        applyCloud ??= (paths, delete, check, beforeDelete) => OneDriveAudioRetention.ApplyAsync(paths, delete, check, beforeDelete, cloudDecision);
         if (!string.IsNullOrWhiteSpace(meeting.ManifestPath) || string.IsNullOrWhiteSpace(meeting.Stem) ||
             string.IsNullOrWhiteSpace(meeting.MarkdownPath) || string.IsNullOrWhiteSpace(meeting.JsonPath) ||
             string.IsNullOrWhiteSpace(meeting.ReadyMarkerPath) ||

@@ -875,14 +875,16 @@ public sealed class TranscriptFirstRetentionTests
     public async Task ExpiryReceiptIsNotWrittenForAnUnavailableCloudFile()
     {
         var receiptWritten = false;
+        var reasons = new List<string>();
         var missing = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"), "missing.wav");
         var changed = await OneDriveAudioRetention.ApplyAsync([missing], delete: true, () => { }, () =>
         {
             receiptWritten = true;
             return Task.CompletedTask;
-        });
+        }, reasons.Add);
         Assert.Equal(0, changed);
         Assert.False(receiptWritten);
+        if (OperatingSystem.IsWindows()) Assert.Single(reasons);
     }
 
     [Fact]

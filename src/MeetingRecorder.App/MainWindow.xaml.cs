@@ -3584,11 +3584,16 @@ public partial class MainWindow : Window
         {
             if (!MayContinue()) return;
             var terminal = await _processingQueue.GetTerminalTranscriptSessionsAsync(preparation.Token);
+            var cloudOutcomes = new Dictionary<string, int>(StringComparer.Ordinal);
+            void ReportCloudDecision(string outcome) => cloudOutcomes[outcome] = cloudOutcomes.GetValueOrDefault(outcome) + 1;
             var result = await Task.Run(() => _publishedSessionCleanupCycle.RunAsync(config.WorkDir, config.AudioOutputDir,
-                MayContinue, preparation.Token, retentionConfig: config, terminalFailure: meeting => terminal.Contains(meeting.SessionId)), preparation.Token);
+                MayContinue, preparation.Token, retentionConfig: config, terminalFailure: meeting => terminal.Contains(meeting.SessionId),
+                cloudDecision: ReportCloudDecision), preparation.Token);
             if (result.SessionsPruned > 0)
                 _logger.Log($"Published work cleanup revisited {result.SessionsPruned} session(s), reclaiming {result.BytesReclaimed} bytes.");
             _logger.Log($"Audio retention checked {result.RetentionChecks} item(s); {result.RetentionCandidates} reached the cloud decision; {result.RetentionErrors} encountered an error.");
+            if (cloudOutcomes.Count > 0)
+                _logger.Log($"Audio retention cloud outcomes: {string.Join(", ", cloudOutcomes.OrderBy(item => item.Key).Select(item => $"{item.Key}={item.Value}"))}.");
             if (result.UnpinRequests > 0 || result.CloudDeletionRequests > 0)
                 _logger.Log($"Audio retention requested local eviction for {result.UnpinRequests} file(s) and cloud deletion for {result.CloudDeletionRequests} file(s). OneDrive processes these changes asynchronously; cloud deletion is not confirmed by this request.");
         }
