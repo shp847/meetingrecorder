@@ -8,6 +8,21 @@ namespace MeetingRecorder.Core.Tests;
 
 public sealed class MeetingOutputCatalogServiceTests
 {
+    [Fact]
+    public async Task DurationProbe_DoesNotOpenOneDriveAudio()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var audio = Path.Combine(root, "audio.wav");
+        try
+        {
+            await WriteSilentWaveFileAsync(audio, TimeSpan.FromSeconds(5));
+            Assert.Null(MeetingOutputCatalogService.TryReadAudioDuration(audio, _ => true));
+            Assert.InRange(MeetingOutputCatalogService.TryReadAudioDuration(audio, _ => false)!.Value.TotalSeconds, 4.9, 5.1);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

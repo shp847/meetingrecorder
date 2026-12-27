@@ -2731,9 +2731,12 @@ public sealed class MeetingOutputCatalogService
         }
     }
 
-    private static TimeSpan? TryReadAudioDuration(string? audioPath)
+    internal static TimeSpan? TryReadAudioDuration(string? audioPath, Func<string, bool>? isOneDrive = null)
     {
-        if (string.IsNullOrWhiteSpace(audioPath) || !File.Exists(audioPath))
+        // A catalog refresh must not recall playback audio just to find its
+        // duration. Cloud placeholder attributes can change during hydration.
+        if (string.IsNullOrWhiteSpace(audioPath) ||
+            (isOneDrive ?? OneDriveAudioRetention.IsUnderConfiguredRoot)(audioPath) || !File.Exists(audioPath))
         {
             return null;
         }

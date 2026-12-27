@@ -343,7 +343,7 @@ Cleanup can discover and dispatch safe work while Home is open. It respects the 
 
 Split-meeting cleanup keeps the normal two-minute merge limit. It can bridge up to five minutes only for Teams fragments whose preserved manifests contain the exact same specific meeting title and window identity, with at least one fragment no longer than three minutes; longer recurring calls remain separate.
 
-Meeting list refreshes, cleanup analysis, and dropped-audio import are metadata-first for OneDrive-backed folders: the app uses manifest end times when available and skips offline or reparse-point audio files so Files On-Demand placeholders stay dehydrated.
+Meeting list refreshes, cleanup analysis, and dropped-audio import are metadata-first for OneDrive-backed folders: the app uses manifest end times when available and skips offline or reparse-point audio files so Files On-Demand placeholders stay dehydrated. The meeting list does not open OneDrive audio solely to calculate duration; older recordings without an end time may show no duration.
 
 The Meetings tab also exposes a separate manual `Delete Permanently` action from the meeting context menu. That path is irreversible, requires typing `DELETE` to confirm, removes the published audio and transcript artifacts, and also removes the linked session work folder when one still exists.
 
