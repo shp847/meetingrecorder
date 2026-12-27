@@ -296,7 +296,7 @@ internal static class PublishedPartialRecoveryMaintenance
         new[] { manifest.TranscriptionStatus, manifest.PublishStatus, manifest.DiarizationStatus, manifest.SummarizationStatus }
             .All(stage => stage.State is not (StageExecutionState.Running or StageExecutionState.Queued));
 
-    private static bool HasWorkerProcess()
+    internal static bool HasWorkerProcess()
     {
         try
         {

@@ -6,7 +6,7 @@ namespace MeetingRecorder.Core.Services;
 
 // Opens the placeholder itself, never its data stream, and blocks competing
 // writes and renames while its content is checked separately.
-internal sealed class CloudOfflineSourceLease : ICloudEvidenceGuard
+internal sealed class CloudOfflineSourceLease : ICloudHydrationSource
 {
     internal enum PinState { Unavailable, Unspecified, Pinned, Unpinned }
     private readonly SafeFileHandle _handle;
@@ -14,10 +14,15 @@ internal sealed class CloudOfflineSourceLease : ICloudEvidenceGuard
     private readonly FileInfoNative _initial;
     private readonly bool _wasUnpinned;
     internal string Identity => $"{_initial.VolumeSerialNumber:X8}:{_initial.FileIndexHigh:X8}{_initial.FileIndexLow:X8}";
+    internal long LastWriteUtcTicks => DateTime.FromFileTimeUtc(((long)(uint)_initial.LastWriteTime.dwHighDateTime << 32) |
+        (uint)_initial.LastWriteTime.dwLowDateTime).Ticks;
     string ICloudEvidenceGuard.Identity => Identity;
     long ICloudEvidenceGuard.Length => checked((long)(((ulong)_initial.FileSizeHigh << 32) | _initial.FileSizeLow));
     bool ICloudEvidenceGuard.WasUnpinned => _wasUnpinned;
     bool ICloudEvidenceGuard.IsStillSynced() => IsStillSynced();
+    long ICloudHydrationSource.LastWriteUtcTicks => LastWriteUtcTicks;
+    bool ICloudHydrationSource.IsCurrentlyUnpinned => CurrentPinState() == PinState.Unpinned;
+    bool ICloudHydrationSource.TryGetAllocatedBytes(out long bytes) => TryGetAllocatedBytes(out bytes);
 
     private CloudOfflineSourceLease(SafeFileHandle handle, CloudProtectedDirectoryChain parents, FileInfoNative initial, bool wasUnpinned)
     { _handle = handle; _parents = parents; _initial = initial; _wasUnpinned = wasUnpinned; }
@@ -79,6 +84,23 @@ internal sealed class CloudOfflineSourceLease : ICloudEvidenceGuard
         var pinned = (attributes & 0x00080000) != 0;
         var unpinned = (attributes & 0x00100000) != 0;
         return pinned && unpinned ? PinState.Unavailable : pinned ? PinState.Pinned : unpinned ? PinState.Unpinned : PinState.Unspecified;
+    }
+
+    // Allocation is read from the guarded placeholder handle, not from a path
+    // that could have been replaced. Recheck identity and sync around it.
+    internal bool TryGetAllocatedBytes(out long bytes)
+    {
+        bytes = 0;
+        try
+        {
+            if (!IsStillSynced()) return false;
+            var observed = ImportedOwnedRestage.GetAllocatedBytes(_handle);
+            if (!IsStillSynced() || observed < 0) return false;
+            bytes = observed;
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or ObjectDisposedException)
+        { return false; }
     }
 
     private static bool ReadState(SafeFileHandle handle, out FileInfoNative info, out uint attributes)

@@ -78,26 +78,36 @@ internal static class CloudHydrationIntent
     }
 
     internal static async Task<RestoreDecision> RestoreOneDriveAsync(Record record, Func<bool> held, CancellationToken token)
+        => await RestoreOneDriveAsync(record.Target, record.Identity, held, token);
+
+    internal static async Task<RestoreDecision> RestoreOneDriveAsync(string target, string identity, Func<bool> held, CancellationToken token,
+        long? expectedLastWriteUtcTicks = null, long? expectedLength = null)
     {
         token.ThrowIfCancellationRequested();
         try
         {
             CloudOfflineSourceLease.PinState state;
-            using (var source = CloudOfflineSourceLease.Open(record.Target))
+            using (var source = CloudOfflineSourceLease.Open(target))
             {
-                if (source.Identity != record.Identity || !source.IsStillSynced()) return RestoreDecision.Wait;
+                if (!string.Equals(source.Identity, identity, StringComparison.OrdinalIgnoreCase) ||
+                    expectedLastWriteUtcTicks is { } expected && source.LastWriteUtcTicks != expected ||
+                    expectedLength is { } length && ((ICloudEvidenceGuard)source).Length != length || !source.IsStillSynced()) return RestoreDecision.Wait;
                 state = source.CurrentPinState();
             }
             if (state == CloudOfflineSourceLease.PinState.Pinned) return RestoreDecision.UserPinned;
             if (state == CloudOfflineSourceLease.PinState.Unpinned) return RestoreDecision.Restored;
             if (state != CloudOfflineSourceLease.PinState.Unspecified || held()) return RestoreDecision.Wait;
-            await OneDriveAudioRetention.ApplyAsync([record.Target], false, () =>
+            await OneDriveAudioRetention.ApplyAsync([target], false, () =>
             {
                 token.ThrowIfCancellationRequested();
-                if (held()) throw new IOException("Cloud restore is held.");
-            }, expectedIdentity: record.Identity);
-            using var verified = CloudOfflineSourceLease.Open(record.Target);
-            if (verified.Identity != record.Identity || !verified.IsStillSynced()) return RestoreDecision.Wait;
+                if (held() || expectedLastWriteUtcTicks is { } expected && File.GetLastWriteTimeUtc(target).Ticks != expected ||
+                    expectedLength is { } length && new FileInfo(target).Length != length)
+                    throw new IOException("Cloud restore is held or the source changed.");
+            }, expectedIdentity: identity.ToUpperInvariant());
+            using var verified = CloudOfflineSourceLease.Open(target);
+            if (!string.Equals(verified.Identity, identity, StringComparison.OrdinalIgnoreCase) ||
+                expectedLastWriteUtcTicks is { } expectedAfter && verified.LastWriteUtcTicks != expectedAfter ||
+                expectedLength is { } lengthAfter && ((ICloudEvidenceGuard)verified).Length != lengthAfter || !verified.IsStillSynced()) return RestoreDecision.Wait;
             return verified.CurrentPinState() switch
             {
                 CloudOfflineSourceLease.PinState.Unpinned => RestoreDecision.Restored,

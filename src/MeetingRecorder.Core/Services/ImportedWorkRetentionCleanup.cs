@@ -1,5 +1,6 @@
 using MeetingRecorder.Core.Configuration;
 using MeetingRecorder.Core.Domain;
+using System.Net.NetworkInformation;
 
 namespace MeetingRecorder.Core.Services;
 
@@ -10,11 +11,32 @@ internal static class ImportedWorkRetentionCleanup
         IReadOnlyList<MeetingOutputRecord> catalog, Func<bool> mayContinue, CancellationToken token,
         Func<string, bool>? isCloudSource = null, Func<string, ICloudEvidenceGuard>? openSource = null,
         Func<string, bool>? isLocalSource = null, Action<string>? checkpoint = null,
-        Func<string, long>? availableFreeBytes = null)
+        Func<string, long>? availableFreeBytes = null, ImportedCloudHydrationExecution? cloudExecution = null,
+        Func<bool>? cloudUnmetered = null, Func<string, string, Stream>? openContent = null)
+    {
+        using var network = cloudExecution is null ? null : new CloudNetworkGuard(cloudUnmetered ?? CloudRecoveryEnvironment.IsConfirmedUnmetered, token);
+        try
+        {
+            return await TryReclaimCoreAsync(store, manifestPath, config, catalog, mayContinue, network?.Token ?? token,
+                isCloudSource, openSource, isLocalSource, checkpoint, availableFreeBytes, cloudExecution,
+                cloudUnmetered ?? CloudRecoveryEnvironment.IsConfirmedUnmetered, openContent);
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return 0; }
+    }
+
+    private static async Task<long> TryReclaimCoreAsync(SessionManifestStore store, string manifestPath, AppConfig config,
+        IReadOnlyList<MeetingOutputRecord> catalog, Func<bool> mayContinue, CancellationToken token,
+        Func<string, bool>? isCloudSource, Func<string, ICloudEvidenceGuard>? openSource,
+        Func<string, bool>? isLocalSource, Action<string>? checkpoint, Func<string, long>? availableFreeBytes,
+        ImportedCloudHydrationExecution? cloudExecution, Func<bool> cloudUnmetered, Func<string, string, Stream>? openContent)
     {
         isCloudSource ??= OneDriveAudioRetention.IsUnderConfiguredRoot;
         openSource ??= path => CloudOfflineSourceLease.Open(path);
         isLocalSource ??= CloudFileStorageOptimizer.IsLocalContentReadable;
+        var pendingRoot = Path.GetDirectoryName(manifestPath);
+        if (pendingRoot is null || (cloudExecution is null && ImportedCloudHydrationIntent.Exists(pendingRoot)) ||
+            (cloudExecution is not null && (!cloudExecution.IsHeld ||
+                !string.Equals(Path.GetFullPath(manifestPath), cloudExecution.Record.ImportManifest, StringComparison.OrdinalIgnoreCase)))) return 0;
         if (!mayContinue() || !MeetingRecoverySourceInspector.InputsWithinRoots([manifestPath], [config.WorkDir]) ||
             !CloudFileStorageOptimizer.IsLocalContentReadable(manifestPath)) return 0;
         var first = await store.LoadAsync(manifestPath, token);
@@ -28,7 +50,7 @@ internal static class ImportedWorkRetentionCleanup
         { return await ImportedWorkExpiredStageCleanup.TryReclaimAsync(store, manifestPath, config, mayContinue, token); }
         catch (DirectoryNotFoundException)
         { return await ImportedWorkExpiredStageCleanup.TryReclaimAsync(store, manifestPath, config, mayContinue, token); }
-        if (!isLocalSource(sourcePath)) return 0;
+        if (cloudExecution is null && !isLocalSource(sourcePath)) return 0;
         var matches = catalog.Where(record => record.AudioPath is not null &&
             string.Equals(Path.GetFullPath(record.AudioPath), sourcePath, StringComparison.OrdinalIgnoreCase) &&
             !string.IsNullOrWhiteSpace(record.ManifestPath)).Take(2).ToArray();
@@ -83,12 +105,16 @@ internal static class ImportedWorkRetentionCleanup
             !string.Equals(Path.GetFullPath(Path.Combine(sessionRoot, job.StagedWorkIdentity)), stagePath, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(Path.GetFullPath(manifest.ImportedSourceAudio!.OriginalPath), sourcePath, StringComparison.OrdinalIgnoreCase) ||
             job.ProbeReceipt is null && job.ReadinessSnapshot is not null) return 0;
+        if (cloudExecution is not null && (!cloudExecution.IsHeld ||
+            !ImportedCloudHydrationRecovery.Matches(cloudExecution.Record, manifest, sourceManifest, job, sessionRoot) ||
+            !string.Equals(Path.GetFullPath(sourceManifestPath), cloudExecution.Record.SourceManifest, StringComparison.OrdinalIgnoreCase))) return 0;
         var existingMarker = ImportedWorkRetentionReceipt.Exists(sessionRoot);
         if (!existingMarker && (manifest.ImportedSourceAudio.OutputStem is not null || job.ProbeReceipt is not null ||
             job.ReadinessSnapshot is not null || job.QueueIntent != ExternalAudioImportQueueIntent.None)) return 0;
 
         bool Held() => ImportedOwnedRestage.ExistsOrThrow(Path.Combine(sessionRoot, "keep-audio")) ||
             ImportedOwnedRestage.ExistsOrThrow(Path.Combine(sourceRoot, "keep-audio")) ||
+            (cloudExecution is null && ImportedCloudHydrationIntent.Exists(sessionRoot)) ||
             manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true ||
             sourceManifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true;
         void Check()
@@ -106,6 +132,19 @@ internal static class ImportedWorkRetentionCleanup
         if (!await TranscriptFirstRetention.HasVerifiedTranscriptAsync(markdown, json, ready, sourceManifest.SessionId, token) ||
             !await TranscriptFirstRetention.HasMatchingRecoveryCoverageAsync(json, sourceManifest.PartialAudioRecovery, token)) return 0;
 
+        await using var durableSourceTranscript = cloudExecution is null ? null :
+            await DurableTranscriptEvidence.OpenAsync(config.TranscriptOutputDir, markdown, json, ready,
+                sourceManifest.SessionId, sourceManifest.PartialAudioRecovery, token);
+        var importedOutputs = cloudExecution is null ? [] : catalog.Where(record => record.ManifestPath is not null &&
+            string.Equals(Path.GetFullPath(record.ManifestPath), Path.GetFullPath(manifestPath), StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
+        await using var durableImportTranscript = importedOutputs.Length == 1 && importedOutputs[0] is
+            { MarkdownPath: { } importedMarkdown, JsonPath: { } importedJson, ReadyMarkerPath: { } importedReady }
+            ? await DurableTranscriptEvidence.OpenAsync(config.TranscriptOutputDir, importedMarkdown, importedJson, importedReady,
+                manifest.SessionId, manifest.PartialAudioRecovery, token) : null;
+        var legacyProjection = importedOutputs.Length == 0 && manifest.ImportedSourceAudio!.OutputStem is null &&
+            job.ProbeReceipt is null && job.ReadinessSnapshot is null && job.QueueIntent == ExternalAudioImportQueueIntent.None;
+        if (cloudExecution is not null && (durableSourceTranscript is null || !legacyProjection && durableImportTranscript is null)) return 0;
+
         using var stageHandle = OneDriveAudioRetention.OpenLocalAudioForVerifiedRemoval(stagePath);
         if (stageHandle.IsInvalid) return 0;
         var stageIdentity = ImportedOwnedRestage.GetIdentity(stageHandle);
@@ -114,13 +153,29 @@ internal static class ImportedWorkRetentionCleanup
         var lastWrite = File.GetLastWriteTimeUtc(stagePath);
         using var source = openSource(sourcePath);
         if (!source.IsStillSynced()) return 0;
-        await using var audio = ImportedWorkRestager.OpenVerifiedContent(sourcePath, source.Identity);
+        long Free(string path) => availableFreeBytes?.Invoke(path) ?? new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))!).AvailableFreeSpace;
+        if (cloudExecution is not null)
+        {
+            var record = cloudExecution.Record;
+            var sameDrive = string.Equals(Path.GetPathRoot(Path.GetFullPath(config.WorkDir)), Path.GetPathRoot(sourcePath), StringComparison.OrdinalIgnoreCase);
+            if (source is not ICloudHydrationSource cloud || !cloudExecution.IsHeld || !cloud.WasUnpinned || !cloud.IsCurrentlyUnpinned ||
+                source.Identity != record.SourceIdentity || source.Length != record.SourceLength || staged.Length != record.SourceLength ||
+                cloud.LastWriteUtcTicks != record.SourceLastWriteUtcTicks ||
+                !cloudUnmetered() || !ImportedWorkRestager.HasInitialSpace(Free(config.WorkDir), Free(sourcePath), sameDrive, staged.Length)) return 0;
+        }
         void CheckProof()
         {
             Check();
-            if (!source.IsStillSynced() || !isLocalSource(sourcePath))
+            if (!source.IsStillSynced() || cloudExecution is null && !isLocalSource(sourcePath) ||
+                cloudExecution is not null && (!cloudExecution.IsHeld || source is not ICloudHydrationSource cloud || !cloud.IsCurrentlyUnpinned ||
+                    !cloudUnmetered() || Free(config.WorkDir) < TranscriptFirstRetention.PressureEvictionBytes ||
+                    Free(sourcePath) < TranscriptFirstRetention.PressureEvictionBytes ||
+                    durableSourceTranscript?.IsStillDurable() != true || !legacyProjection && durableImportTranscript?.IsStillDurable() != true))
                 throw new IOException("Retained source changed during import verification.");
         }
+        CheckProof();
+        await using var audio = (openContent ?? ImportedWorkRestager.OpenVerifiedContent)(sourcePath, source.Identity);
+        CheckProof();
         var existingUsesDelta = false;
         if (existingMarker)
         {
@@ -194,6 +249,36 @@ internal static class ImportedWorkRetentionCleanup
 
     internal static bool ReviewExpired(MeetingSessionManifest manifest) =>
         manifest.ImportedWorkReviewSinceUtc is { } review && TranscriptFirstRetention.HasExpired(review, DateTimeOffset.UtcNow, 60);
+
+    private sealed class CloudNetworkGuard : IDisposable
+    {
+        private readonly CancellationTokenSource _source;
+        private readonly Func<bool> _unmetered;
+        private readonly NetworkAddressChangedEventHandler _address;
+        private readonly NetworkAvailabilityChangedEventHandler _availability;
+        internal CancellationToken Token => _source.Token;
+        internal CloudNetworkGuard(Func<bool> unmetered, CancellationToken token)
+        {
+            _source = CancellationTokenSource.CreateLinkedTokenSource(token);
+            _unmetered = unmetered;
+            _address = (_, _) => Changed();
+            _availability = (_, _) => Changed();
+            NetworkChange.NetworkAddressChanged += _address;
+            NetworkChange.NetworkAvailabilityChanged += _availability;
+        }
+        private void Changed()
+        {
+            try { if (!_unmetered()) _source.Cancel(); }
+            catch (ObjectDisposedException) { }
+            catch { try { _source.Cancel(); } catch (ObjectDisposedException) { } }
+        }
+        public void Dispose()
+        {
+            NetworkChange.NetworkAddressChanged -= _address;
+            NetworkChange.NetworkAvailabilityChanged -= _availability;
+            _source.Dispose();
+        }
+    }
 
     internal static bool IsCandidate(MeetingSessionManifest manifest)
     {

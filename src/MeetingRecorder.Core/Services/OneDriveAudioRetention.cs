@@ -146,6 +146,37 @@ internal static class OneDriveAudioRetention
         return TryGetFileIdentity(handle, out identity, requireSingleLink: false);
     }
 
+    // Reissue a user's existing unpin intent after app-owned hydration. The
+    // provider may act asynchronously; success is not evidence of eviction.
+    // Exclusive access prevents a concurrent user pin from being overwritten.
+    internal static bool RetryExistingUnpin(ImportedCloudHydrationIntent.Record record, Func<bool> held)
+    {
+        if (!OperatingSystem.IsWindows() || !IsUnderConfiguredRoot(record.SourcePath) || held()) return false;
+        try
+        {
+            var parent = Path.GetDirectoryName(record.SourcePath) ?? throw new IOException("Cloud source parent is unavailable.");
+            using var parents = CloudProtectedDirectoryChain.Open(parent, parent);
+            using var visibility = CloudPlaceholderVisibility.Enter();
+            if (!visibility.Available) return false;
+            const uint readData = 0x1, readAttributes = 0x80, writeAttributes = 0x100, noRecall = 0x00100000;
+            using var handle = CreateFile(ImportedOwnedRestage.ToExtendedPath(record.SourcePath), readData | readAttributes | writeAttributes,
+                0, IntPtr.Zero, 3, OpenReparsePoint | noRecall, IntPtr.Zero);
+            if (handle.IsInvalid || held() || !IsSynced(handle, out var attributes) || (attributes & Pinned) != 0 ||
+                (attributes & Unpinned) == 0 || !TryGetFileIdentity(handle, out var identity) ||
+                !string.Equals(identity, record.SourceIdentity, StringComparison.OrdinalIgnoreCase) ||
+                !GetFileInformationByHandle(handle, out var info)) return false;
+            var length = checked((long)(((ulong)info.FileSizeHigh << 32) | info.FileSizeLow));
+            var ticks = DateTime.FromFileTimeUtc(((long)(uint)info.LastWriteTime.dwHighDateTime << 32) |
+                (uint)info.LastWriteTime.dwLowDateTime).Ticks;
+            if (length != record.SourceLength || ticks != record.SourceLastWriteUtcTicks || held() ||
+                !IsSynced(handle, out attributes) || (attributes & Pinned) != 0 || (attributes & Unpinned) == 0) return false;
+            return CfSetPinState(handle, 2, 0, IntPtr.Zero) == 0;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or
+            NotSupportedException or System.Security.SecurityException or EntryPointNotFoundException or DllNotFoundException or OverflowException)
+        { return false; }
+    }
+
     internal static bool TryGetFileIdentity(SafeFileHandle handle, out string identity, bool requireSingleLink = true)
     {
         identity = string.Empty;

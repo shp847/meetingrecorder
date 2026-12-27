@@ -18,10 +18,68 @@ internal static class ImportedWorkSourceReference
     internal static async Task<ImportedWorkReceiptLease?> EnsureAsync(ImportedWorkRetentionReceipt receipt,
         string importManifest, AppConfig config, CancellationToken token, Action? beforeCommit = null)
     {
-        var sourceRoot = Path.GetDirectoryName(receipt.SourceManifest)!;
-        var path = ReferencePath(sourceRoot, receipt.Intent);
         var expected = FromReceipt(receipt, importManifest);
-        if (!IsValid(expected, receipt.SourceManifest, receipt.SourceSessionId, config)) return null;
+        return await EnsureCoreAsync(expected, config, token, beforeCommit);
+    }
+
+    // The pending cloud intent is already committed and held. Protect its
+    // source against expiry before any hydration can start.
+    internal static async Task<ImportedWorkReceiptLease?> EnsureCloudIntentAsync(ImportedCloudHydrationIntent.Lease intent,
+        AppConfig config, CancellationToken token, Action? beforeCommit = null)
+    {
+        if (!intent.IsHeld) return null;
+        var record = intent.Record;
+        var expected = new Reference(1, record.Intent, record.JobId, record.SourceManifest, record.SourceSessionId,
+            record.ImportManifest, record.ImportSessionId, record.SourcePath);
+        var result = await EnsureCoreAsync(expected, config, token, () =>
+        {
+            if (!intent.IsHeld) throw new IOException("Cloud hydration intent is no longer held.");
+            beforeCommit?.Invoke();
+        });
+        if (intent.IsHeld) return result;
+        if (result is not null) await result.DisposeAsync();
+        return null;
+    }
+
+    internal static async Task<bool> MatchesCloudIntentAsync(ImportedWorkReceiptLease reference,
+        ImportedCloudHydrationIntent.Lease intent, CancellationToken token)
+    {
+        try
+        {
+            if (!intent.IsHeld || reference.Content.SafeFileHandle.IsClosed) return false;
+            var record = intent.Record;
+            var expected = new Reference(1, record.Intent, record.JobId, record.SourceManifest, record.SourceSessionId,
+                record.ImportManifest, record.ImportSessionId, record.SourcePath);
+            if (!string.Equals(reference.Path,
+                    ReferencePath(Path.GetDirectoryName(record.SourceManifest)!, record.Intent), StringComparison.OrdinalIgnoreCase)) return false;
+            reference.Content.Position = 0;
+            var actual = await ReadAsync(reference, token);
+            return intent.IsHeld && actual is not null && Matches(actual, expected);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or JsonException or NotSupportedException or System.Security.SecurityException)
+        { return false; }
+    }
+
+    // Open only the existing reverse reference; comparison must never create a
+    // substitute if the durable protection disappeared after admission.
+    internal static Task<ImportedWorkReceiptLease?> OpenCloudIntentAsync(ImportedCloudHydrationIntent.Lease intent,
+        CancellationToken token)
+    {
+        if (!intent.IsHeld) return Task.FromResult<ImportedWorkReceiptLease?>(null);
+        var record = intent.Record;
+        var expected = new Reference(1, record.Intent, record.JobId, record.SourceManifest, record.SourceSessionId,
+            record.ImportManifest, record.ImportSessionId, record.SourcePath);
+        var root = Path.GetDirectoryName(record.SourceManifest)!;
+        return OpenMatchingAsync(ReferencePath(root, record.Intent), root, expected, null, token);
+    }
+
+    private static async Task<ImportedWorkReceiptLease?> EnsureCoreAsync(Reference expected, AppConfig config,
+        CancellationToken token, Action? beforeCommit)
+    {
+        var sourceRoot = Path.GetDirectoryName(expected.SourceManifest)!;
+        var path = ReferencePath(sourceRoot, expected.Intent);
+        if (!IsValid(expected, expected.SourceManifest, expected.SourceSessionId, config)) return null;
         await SweepTemporariesAsync(sourceRoot, expected, DateTimeOffset.UtcNow, token);
         if (ImportedOwnedRestage.ExistsOrThrow(path)) return await OpenMatchingAsync(path, sourceRoot, expected, null, token);
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
@@ -69,6 +127,7 @@ internal static class ImportedWorkSourceReference
         var root = Path.GetDirectoryName(sourceManifest)!;
         try
         {
+            if (await ImportedCloudHydrationGate.BlocksSourceAsync(config, sourceManifest, sourceSessionId, token)) return true;
             var paths = Directory.EnumerateFiles(root, Prefix + "*.json", SearchOption.TopDirectoryOnly).Take(1025).ToArray();
             if (paths.Length > 1024) return true;
             foreach (var path in paths)
@@ -81,6 +140,9 @@ internal static class ImportedWorkSourceReference
                     !CloudFileStorageOptimizer.IsLocalContentReadable(reference.ImportManifest)) return true;
                 var manifest = await store.LoadAsync(reference.ImportManifest, token);
                 if (!string.Equals(manifest.SessionId, reference.ImportSessionId, StringComparison.Ordinal)) return true;
+                // An import may have hydrated the playback before a retention
+                // receipt existed. Preserve its source until that intent settles.
+                if (ImportedCloudHydrationIntent.Exists(Path.GetDirectoryName(reference.ImportManifest)!)) return true;
                 if (ImportedOwnedRestage.ExistsOrThrow(Path.Combine(Path.GetDirectoryName(reference.ImportManifest)!, "keep-audio")) ||
                     manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true) return true;
                 // A different concurrent request for the same import is held as
@@ -107,6 +169,7 @@ internal static class ImportedWorkSourceReference
         var root = Path.GetDirectoryName(sourceManifest)!;
         try
         {
+            if (await ImportedCloudHydrationGate.BlocksSourceAsync(config, sourceManifest, sourceSessionId, token)) return;
             if (ImportedOwnedRestage.ExistsOrThrow(sourceAudio)) return;
             foreach (var path in Directory.EnumerateFiles(root, Prefix + "*.json", SearchOption.TopDirectoryOnly).Take(1024))
             {
@@ -120,6 +183,7 @@ internal static class ImportedWorkSourceReference
                         !string.Equals(reference.SourcePath, sourceAudio, StringComparison.OrdinalIgnoreCase) ||
                         !CloudFileStorageOptimizer.IsLocalContentReadable(reference.ImportManifest)) continue;
                     var manifest = await store.LoadAsync(reference.ImportManifest, token);
+                    if (ImportedCloudHydrationIntent.Exists(Path.GetDirectoryName(reference.ImportManifest)!)) continue;
                     var reviewExpired = manifest.ImportedWorkReviewSinceUtc is { } review &&
                         TranscriptFirstRetention.HasExpired(review, DateTimeOffset.UtcNow, 60);
                     if (manifest.SessionId != reference.ImportSessionId ||

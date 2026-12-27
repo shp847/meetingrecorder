@@ -12,9 +12,10 @@ internal sealed class ImportedWorkReceiptLease : IAsyncDisposable
 {
     private readonly CloudProtectedDirectoryChain _parents;
     internal FileStream Content { get; }
+    internal string Path { get; }
 
-    private ImportedWorkReceiptLease(CloudProtectedDirectoryChain parents, FileStream content)
-    { _parents = parents; Content = content; }
+    private ImportedWorkReceiptLease(CloudProtectedDirectoryChain parents, FileStream content, string path)
+    { _parents = parents; Content = content; Path = path; }
 
     internal static ImportedWorkReceiptLease Open(string path, string sessionRoot, bool distinguishUnsafe = false)
     {
@@ -22,7 +23,7 @@ internal sealed class ImportedWorkReceiptLease : IAsyncDisposable
         if (!OperatingSystem.IsWindows() || !MeetingRecoverySourceInspector.InputsWithinRoots([path], [sessionRoot]) ||
             !MeetingRecoverySourceInspector.HasNoReparseAncestors(path, sessionRoot) || !TranscriptFirstRetention.IsOwnedPath(path))
             throw Unsafe("Recovery intent path is unsafe.");
-        var parent = Path.GetDirectoryName(path) ?? throw new IOException("Recovery intent parent is unavailable.");
+        var parent = System.IO.Path.GetDirectoryName(path) ?? throw new IOException("Recovery intent parent is unavailable.");
         var parents = CloudProtectedDirectoryChain.Open(sessionRoot, parent);
         SafeFileHandle? handle = null;
         try
@@ -40,7 +41,7 @@ internal sealed class ImportedWorkReceiptLease : IAsyncDisposable
                 throw Unsafe("Recovery intent is unsafe.");
             var content = new FileStream(handle, FileAccess.Read, 4096, isAsync: false);
             handle = null;
-            return new ImportedWorkReceiptLease(parents, content);
+            return new ImportedWorkReceiptLease(parents, content, System.IO.Path.GetFullPath(path));
         }
         catch { handle?.Dispose(); parents.Dispose(); throw; }
     }

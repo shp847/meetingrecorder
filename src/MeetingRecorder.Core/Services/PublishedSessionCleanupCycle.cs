@@ -202,6 +202,13 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         var restored = 0;
         if (retentionConfig is not null && mayContinue())
         {
+            if (ImportedCloudHydrationGate.Exists(root))
+            {
+                var recovery = await ImportedCloudHydrationRecovery.RecoverGlobalAsync(store, retentionConfig, mayContinue, cancellationToken);
+                if (recovery == ImportedCloudHydrationRecovery.Outcome.Review) errors++;
+                if (recovery is ImportedCloudHydrationRecovery.Outcome.Review or ImportedCloudHydrationRecovery.Outcome.Settled or ImportedCloudHydrationRecovery.Outcome.UserPinned)
+                    cloudDecision?.Invoke("import-cloud-recovery-" + recovery.ToString().ToLowerInvariant());
+            }
             var imports = OrderImportedSessions(sessions);
             if (imports.Length == 0) { _lastImportedSession = null; _lastImportedBytes = null; }
             else
@@ -220,6 +227,45 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                             Path.Combine(candidate.Path, "manifest.json"), retentionConfig, catalog, mayContinue, cancellationToken,
                             availableFreeBytes: availableFreeBytes);
                         if (reclaimed > 0) { pruned++; bytes += reclaimed; }
+                        else if (mayContinue())
+                        {
+                            var manifestPath = Path.Combine(candidate.Path, "manifest.json");
+                            try
+                            {
+                                var admitted = await ImportedCloudHydrationAdmission.TryBeginAsync(store, manifestPath, retentionConfig,
+                                    catalog, mayContinue, cancellationToken, availableFreeBytes: availableFreeBytes);
+                                if (admitted == ImportedCloudHydrationAdmission.Outcome.Review)
+                                {
+                                    errors++;
+                                    cloudDecision?.Invoke("import-cloud-admission-review");
+                                }
+                                if (admitted == ImportedCloudHydrationAdmission.Outcome.Ready)
+                                {
+                                    await using var execution = await ImportedCloudHydrationExecution.OpenAsync(retentionConfig,
+                                        manifestPath, cancellationToken);
+                                    if (execution is not null)
+                                    {
+                                        var stageBytes = await ImportedWorkRetentionCleanup.TryReclaimAsync(store, manifestPath,
+                                            retentionConfig, catalog, mayContinue, cancellationToken,
+                                            availableFreeBytes: availableFreeBytes, cloudExecution: execution);
+                                        if (stageBytes > 0) cloudDecision?.Invoke("import-cloud-stage-reclaimed-pending-settlement");
+                                    }
+                                }
+                            }
+                            finally
+                            {
+                                // Admission can be interrupted after publishing a local intent but before
+                                // its global gate. Revisit either state after releasing execution locks.
+                                if (!cancellationToken.IsCancellationRequested && ImportedCloudHydrationIntent.Exists(candidate.Path))
+                                {
+                                    var settled = ImportedCloudHydrationGate.Exists(root)
+                                        ? await ImportedCloudHydrationRecovery.RecoverGlobalAsync(store, retentionConfig, mayContinue, cancellationToken)
+                                        : await ImportedCloudHydrationRecovery.RecoverOrphanAsync(store, retentionConfig, manifestPath, mayContinue, cancellationToken);
+                                    if (settled == ImportedCloudHydrationRecovery.Outcome.Review) errors++;
+                                    cloudDecision?.Invoke("import-cloud-recovery-" + settled.ToString().ToLowerInvariant());
+                                }
+                            }
+                        }
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or
@@ -245,6 +291,14 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     if (retentionConfig is not null)
                     {
                         checks++;
+                        if (ImportedCloudHydrationIntent.Exists(session))
+                        {
+                            var cloudRecovery = await ImportedCloudHydrationRecovery.RecoverOrphanAsync(store, retentionConfig,
+                                manifestPath, mayContinue, cancellationToken);
+                            if (cloudRecovery == ImportedCloudHydrationRecovery.Outcome.Review) errors++;
+                            if (cloudRecovery is ImportedCloudHydrationRecovery.Outcome.Review or ImportedCloudHydrationRecovery.Outcome.Settled or ImportedCloudHydrationRecovery.Outcome.UserPinned)
+                                cloudDecision?.Invoke("import-cloud-recovery-" + cloudRecovery.ToString().ToLowerInvariant());
+                        }
                         await ImportedWorkRestager.RestorePendingUnpinAsync(store, manifestPath, retentionConfig,
                             mayContinue, cancellationToken);
                         var recovery = await PublishedPartialRecoveryMaintenance.RunAsync(store, manifestPath,

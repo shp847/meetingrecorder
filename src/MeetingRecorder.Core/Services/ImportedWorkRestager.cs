@@ -38,6 +38,7 @@ internal static class ImportedWorkRestager
     {
         var sessionRoot = Path.GetDirectoryName(manifestPath);
         if (sessionRoot is null || !ImportedWorkRetentionReceipt.Exists(sessionRoot)) return new(Outcome.None);
+        if (ImportedCloudHydrationIntent.Exists(sessionRoot)) return new(Outcome.Deferred);
         if (config is null || manifest.ImportedSourceAudio is null ||
             !MeetingRecoverySourceInspector.InputsWithinRoots([manifestPath], [config.WorkDir]) ||
             !TranscriptFirstRetention.IsOwnedPath(manifestPath + ".artifact-lock"))
@@ -47,7 +48,7 @@ internal static class ImportedWorkRestager
             var processing = Path.Combine(sessionRoot, "processing");
             using var parents = CloudProtectedDirectoryChain.Open(config.WorkDir, processing);
             await using var mutation = MeetingArtifactMutationLock.TryAcquire(manifestPath);
-            if (mutation is null) return new(Outcome.Deferred);
+            if (mutation is null || ImportedCloudHydrationIntent.Exists(sessionRoot)) return new(Outcome.Deferred);
             // Holds may have changed after the caller's initial observation.
             manifest = await store.LoadAsync(manifestPath, token);
             if (manifest.ImportedSourceAudio is null ||

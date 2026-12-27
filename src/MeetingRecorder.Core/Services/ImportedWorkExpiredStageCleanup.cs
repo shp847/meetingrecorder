@@ -10,7 +10,7 @@ internal static class ImportedWorkExpiredStageCleanup
         Func<bool> mayContinue, CancellationToken token)
     {
         var root = Path.GetDirectoryName(manifestPath)!;
-        if (!ImportedWorkRetentionReceipt.Exists(root) || !mayContinue()) return 0;
+        if (ImportedCloudHydrationIntent.Exists(root) || !ImportedWorkRetentionReceipt.Exists(root) || !mayContinue()) return 0;
         var processing = Path.Combine(root, "processing");
         using var importWorker = MeetingWorkerLifetimeGuard.TryAcquire(manifestPath);
         if (importWorker is null) return 0;
@@ -55,6 +55,7 @@ internal static class ImportedWorkExpiredStageCleanup
         var protectedTranscriptPaths = new List<string>();
         bool Held() => ImportedOwnedRestage.ExistsOrThrow(Path.Combine(root, "keep-audio")) ||
             ImportedOwnedRestage.ExistsOrThrow(Path.Combine(sourceRoot, "keep-audio")) ||
+            ImportedCloudHydrationIntent.Exists(root) ||
             manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true ||
             source.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true;
         void Check()
