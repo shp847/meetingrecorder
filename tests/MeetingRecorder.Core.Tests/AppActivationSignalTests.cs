@@ -42,16 +42,16 @@ public sealed class AppActivationSignalTests
         using var signal = new AppActivationSignal(signalName, acknowledgementSignalName);
         using var cancellationTokenSource = new CancellationTokenSource(TimeSpan.FromSeconds(10));
 
-        var waitTask = signal.WaitForSignalAsync(cancellationTokenSource.Token);
-        var activationTask = Task.Run(() => AppActivationSignal.TrySignalAndWaitForAcknowledgement(
-            signalName,
-            acknowledgementSignalName,
-            TimeSpan.FromSeconds(10)));
+        // Complete the handshake independently of unrelated test-runner
+        // continuations while retaining the original timeout and assertions.
+        var waitTask = Task.Factory.StartNew(async () =>
+            await signal.WaitForSignalAsync(cancellationTokenSource.Token) && signal.TryAcknowledge(),
+            CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).Unwrap();
+        var activationTask = Task.Factory.StartNew(() => AppActivationSignal.TrySignalAndWaitForAcknowledgement(
+            signalName, acknowledgementSignalName, TimeSpan.FromSeconds(10)), CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
         Assert.True(await waitTask);
-
-        signal.TryAcknowledge();
-
         Assert.True(await activationTask);
     }
 

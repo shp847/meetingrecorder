@@ -7,6 +7,32 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class ImportedCloudHydrationIntentTests
 {
     [Fact]
+    public void ImportFailureDiagnosticDoesNotExposeExceptionMessages()
+    {
+        var error = new IOException("private meeting and path", new System.ComponentModel.Win32Exception(32));
+        var diagnostic = PublishedSessionCleanupCycle.DescribeImportFailure("cloud-source-open", error);
+        Assert.StartsWith("import-work-error-cloud-source-open-IOException-", diagnostic);
+        Assert.EndsWith("-32", diagnostic);
+        Assert.DoesNotContain("private", diagnostic, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task AmbiguousCatalogReportsOnlyTheAdmissionPhase()
+    {
+        using var fixture = new Fixture();
+        using var app = AppDataPaths.PushTestAppRoot(fixture.AppRoot);
+        await fixture.CreateAsync();
+        var catalog = await fixture.CreateCatalogAsync();
+        string? phase = null;
+        Assert.Equal(ImportedCloudHydrationAdmission.Outcome.Review,
+            await fixture.AdmitAsync([catalog[0], catalog[0]], checkpoint: point => phase = point));
+        Assert.Equal("source-catalog", phase);
+        Assert.False(File.Exists(fixture.IntentPath));
+        Assert.True(File.Exists(fixture.Source));
+        Assert.True(File.Exists(fixture.Stage));
+    }
+
+    [Fact]
     public async Task IntentIsDurableAndNeverOverwritesDifferentLinkage()
     {
         using var fixture = new Fixture();

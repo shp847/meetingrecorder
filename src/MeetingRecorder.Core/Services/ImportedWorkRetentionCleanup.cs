@@ -33,6 +33,7 @@ internal static class ImportedWorkRetentionCleanup
         isCloudSource ??= OneDriveAudioRetention.IsUnderConfiguredRoot;
         openSource ??= path => CloudOfflineSourceLease.Open(path);
         isLocalSource ??= CloudFileStorageOptimizer.IsLocalContentReadable;
+        checkpoint?.Invoke("admission");
         var pendingRoot = Path.GetDirectoryName(manifestPath);
         if (pendingRoot is null || (cloudExecution is null && ImportedCloudHydrationIntent.Exists(pendingRoot)) ||
             (cloudExecution is not null && (!cloudExecution.IsHeld ||
@@ -69,6 +70,7 @@ internal static class ImportedWorkRetentionCleanup
             !CloudFileStorageOptimizer.IsLocalContentReadable(sourceManifestPath) ||
             !new[] { manifestPath + ".artifact-lock", sourceManifestPath + ".artifact-lock", stagePath }
                 .All(TranscriptFirstRetention.IsOwnedPath)) return 0;
+        checkpoint?.Invoke("meeting-locks");
         using var importWorker = MeetingWorkerLifetimeGuard.TryAcquire(manifestPath);
         if (importWorker is null) return 0;
         using var sourceWorker = MeetingWorkerLifetimeGuard.TryAcquire(sourceManifestPath);
@@ -125,6 +127,7 @@ internal static class ImportedWorkRetentionCleanup
         }
         if (Held()) return 0;
         Check();
+        checkpoint?.Invoke("transcript");
         if (!new[] { markdown, json, ready }.All(CloudFileStorageOptimizer.IsLocalContentReadable)) return 0;
         await using var markdownHandle = File.Open(markdown, FileMode.Open, FileAccess.Read, FileShare.Read);
         await using var jsonHandle = File.Open(json, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -151,6 +154,7 @@ internal static class ImportedWorkRetentionCleanup
         await using var staged = new FileStream(stageHandle, FileAccess.Read, 131072, false);
         if (staged.Length is <= 44 or > ImportedWorkRetentionReceipt.MaximumAudioBytes) return 0;
         var lastWrite = File.GetLastWriteTimeUtc(stagePath);
+        checkpoint?.Invoke("source-metadata");
         using var source = openSource(sourcePath);
         if (!source.IsStillSynced()) return 0;
         long Free(string path) => availableFreeBytes?.Invoke(path) ?? new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))!).AvailableFreeSpace;
@@ -174,8 +178,10 @@ internal static class ImportedWorkRetentionCleanup
                 throw new IOException("Retained source changed during import verification.");
         }
         CheckProof();
+        checkpoint?.Invoke("source-open");
         await using var audio = (openContent ?? ImportedWorkRestager.OpenVerifiedContent)(sourcePath, source.Identity);
         CheckProof();
+        checkpoint?.Invoke("comparison");
         var existingUsesDelta = false;
         if (existingMarker)
         {
@@ -187,6 +193,7 @@ internal static class ImportedWorkRetentionCleanup
         var hash = await ImportedWorkRetentionProof.CompareAsync(staged, audio, staged.Length, CheckProof, token);
         if (hash is null || existingUsesDelta)
         {
+            checkpoint?.Invoke("difference");
             var identity = new ImportedWorkRetentionReceipt(1, Guid.NewGuid(), job.JobId, manifest.SessionId, sourceManifest.SessionId,
                 sourceManifestPath, sourcePath, stagePath, source.Identity, new string('0', 64), staged.Length, lastWrite.Ticks);
             async Task<bool> FinalCheck(CancellationToken cancellation) =>

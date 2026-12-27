@@ -17,6 +17,7 @@ internal static class ImportedCloudHydrationAdmission
         token.ThrowIfCancellationRequested();
         try
         {
+            checkpoint?.Invoke("input");
             var running = workerRunning ?? PublishedPartialRecoveryMaintenance.HasWorkerProcess;
             var cloud = isCloud ?? OneDriveAudioRetention.IsUnderConfiguredRoot;
             var local = isLocal ?? CloudFileStorageOptimizer.IsLocalContentReadable;
@@ -40,6 +41,7 @@ internal static class ImportedCloudHydrationAdmission
             if (!cloud(sourcePath) || local(sourcePath) ||
                 !string.Equals(Path.GetDirectoryName(sourcePath), Path.TrimEndingDirectorySeparator(Path.GetFullPath(config.AudioOutputDir)), StringComparison.OrdinalIgnoreCase))
                 return Outcome.Deferred;
+            checkpoint?.Invoke("source-catalog");
             var matches = catalog.Where(record => record.AudioPath is not null &&
                 string.Equals(Path.GetFullPath(record.AudioPath), sourcePath, StringComparison.OrdinalIgnoreCase) &&
                 !string.IsNullOrWhiteSpace(record.ManifestPath)).Take(2).ToArray();
@@ -63,6 +65,7 @@ internal static class ImportedCloudHydrationAdmission
             await using var importMutation = MeetingArtifactMutationLock.TryAcquire(importManifest);
             await using var sourceMutation = MeetingArtifactMutationLock.TryAcquire(sourceManifest);
             if (importMutation is null || sourceMutation is null) return Outcome.Deferred;
+            checkpoint?.Invoke("manifest-job");
             await using var importFile = ImportedWorkReceiptLease.Open(importManifest, importRoot, distinguishUnsafe: true);
             await using var sourceFile = ImportedWorkReceiptLease.Open(sourceManifest, sourceRoot, distinguishUnsafe: true);
             await using var jobFile = ImportedWorkReceiptLease.Open(jobPath, importRoot, distinguishUnsafe: true);
@@ -87,6 +90,7 @@ internal static class ImportedCloudHydrationAdmission
             await using var transcript = await DurableTranscriptEvidence.OpenAsync(config.TranscriptOutputDir, markdown, json, ready,
                 source.SessionId, source.PartialAudioRecovery, token);
             if (transcript is null) return Outcome.Deferred;
+            checkpoint?.Invoke("import-catalog");
             var importedOutputs = catalog.Where(record => record.ManifestPath is not null &&
                 string.Equals(Path.GetFullPath(record.ManifestPath), Path.GetFullPath(importManifest), StringComparison.OrdinalIgnoreCase)).Take(2).ToArray();
             if (importedOutputs.Length > 1) return Outcome.Review;
@@ -115,6 +119,7 @@ internal static class ImportedCloudHydrationAdmission
                 ImportedCloudHydrationIntent.IntentFor(job.JobId, import.SessionId, sourcePath, sourceGuard.Identity), job.JobId,
                 import.SessionId, Path.GetFullPath(importManifest), source.SessionId, Path.GetFullPath(sourceManifest), sourcePath,
                 sourceGuard.Identity, sourceGuard.Length, sourceGuard.LastWriteUtcTicks, allocated, true);
+            checkpoint?.Invoke("job-linkage");
             if (!ImportedCloudHydrationRecovery.Matches(record, import, source, job, importRoot)) return Outcome.Review;
             void CheckEvidence()
             {
@@ -125,6 +130,7 @@ internal static class ImportedCloudHydrationAdmission
                     throw new IOException("Cloud import evidence changed.");
             }
             CheckEvidence();
+            checkpoint?.Invoke("intent-journal");
             var begun = await ImportedCloudHydrationIntent.BeginAsync(importRoot, config, record, CheckEvidence, token);
             if (begun == ImportedCloudHydrationIntent.BeginState.Review) return Outcome.Review;
             if (begun != ImportedCloudHydrationIntent.BeginState.Created) return Outcome.Deferred;
@@ -134,6 +140,7 @@ internal static class ImportedCloudHydrationAdmission
             await using var intent = opened.Held;
             await using var reference = await ImportedWorkSourceReference.EnsureCloudIntentAsync(intent, config, token, CheckEvidence);
             if (reference is null) return Outcome.Deferred;
+            checkpoint?.Invoke("gate-journal");
             var gateResult = await ImportedCloudHydrationGate.BeginAsync(config, intent, reference, CheckEvidence, token);
             if (gateResult.Status == ImportedCloudHydrationGate.State.Review) return Outcome.Review;
             if (gateResult.Status != ImportedCloudHydrationGate.State.Created || gateResult.Held is null) return Outcome.Deferred;

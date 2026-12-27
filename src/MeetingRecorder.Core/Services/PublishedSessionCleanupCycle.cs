@@ -28,6 +28,14 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
 
     internal sealed record ImportedOrder(string Path, long Bytes);
 
+    // Log only an internal phase and numeric error codes. Exception messages
+    // may contain meeting names or filesystem paths and must not be included.
+    internal static string DescribeImportFailure(string phase, Exception error)
+    {
+        var native = error.InnerException is System.ComponentModel.Win32Exception win32 ? win32.NativeErrorCode : 0;
+        return $"import-work-error-{phase}-{error.GetType().Name}-{unchecked((uint)error.HResult):X8}-{native}";
+    }
+
     internal static ImportedOrder[] OrderImportedSessions(IEnumerable<string> sessions)
     {
         var found = new List<ImportedOrder>();
@@ -220,33 +228,38 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     cancellationToken.ThrowIfCancellationRequested();
                     if (!mayContinue() || i > 0 && importBudget.Elapsed >= TimeSpan.FromSeconds(10)) break;
                     var candidate = imports[(next + i) % imports.Length];
+                    var importPhase = "local";
                     try
                     {
                         checks++;
                         var reclaimed = await ImportedWorkRetentionCleanup.TryReclaimAsync(store,
                             Path.Combine(candidate.Path, "manifest.json"), retentionConfig, catalog, mayContinue, cancellationToken,
-                            availableFreeBytes: availableFreeBytes);
+                            checkpoint: point => importPhase = "local-" + point, availableFreeBytes: availableFreeBytes);
                         if (reclaimed > 0) { pruned++; bytes += reclaimed; }
                         else if (mayContinue())
                         {
                             var manifestPath = Path.Combine(candidate.Path, "manifest.json");
                             try
                             {
+                                importPhase = "cloud-admission";
                                 var admitted = await ImportedCloudHydrationAdmission.TryBeginAsync(store, manifestPath, retentionConfig,
-                                    catalog, mayContinue, cancellationToken, availableFreeBytes: availableFreeBytes);
+                                    catalog, mayContinue, cancellationToken, availableFreeBytes: availableFreeBytes,
+                                    checkpoint: point => importPhase = "cloud-admission-" + point);
                                 if (admitted == ImportedCloudHydrationAdmission.Outcome.Review)
                                 {
                                     errors++;
-                                    cloudDecision?.Invoke("import-cloud-admission-review");
+                                    cloudDecision?.Invoke("import-cloud-admission-review-" + importPhase);
                                 }
                                 if (admitted == ImportedCloudHydrationAdmission.Outcome.Ready)
                                 {
+                                    importPhase = "cloud-execution";
                                     await using var execution = await ImportedCloudHydrationExecution.OpenAsync(retentionConfig,
                                         manifestPath, cancellationToken);
                                     if (execution is not null)
                                     {
                                         var stageBytes = await ImportedWorkRetentionCleanup.TryReclaimAsync(store, manifestPath,
                                             retentionConfig, catalog, mayContinue, cancellationToken,
+                                            checkpoint: point => importPhase = "cloud-" + point,
                                             availableFreeBytes: availableFreeBytes, cloudExecution: execution);
                                         if (stageBytes > 0) cloudDecision?.Invoke("import-cloud-stage-reclaimed-pending-settlement");
                                     }
@@ -269,7 +282,11 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or
-                        ArgumentException or FormatException or System.Text.Json.JsonException) { errors++; }
+                        ArgumentException or FormatException or System.Text.Json.JsonException)
+                    {
+                        errors++;
+                        cloudDecision?.Invoke(DescribeImportFailure(importPhase, error));
+                    }
                     _lastImportedSession = candidate.Path;
                     _lastImportedBytes = candidate.Bytes;
                     SaveCursor(root);

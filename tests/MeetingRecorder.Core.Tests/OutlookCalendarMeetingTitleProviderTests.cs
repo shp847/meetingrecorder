@@ -223,6 +223,7 @@ public sealed class OutlookCalendarMeetingTitleProviderTests
     {
         using var release = new ManualResetEventSlim(false);
         using var firstCallObserved = new ManualResetEventSlim(false);
+        using var secondCallStarted = new ManualResetEventSlim(false);
         var source = new BlockingOutlookCalendarAppointmentSource(
             release,
             firstCallObserved,
@@ -237,23 +238,28 @@ public sealed class OutlookCalendarMeetingTitleProviderTests
             source,
             appointmentReadTimeout: TimeSpan.FromSeconds(10));
 
-        var firstLookup = Task.Run(() => provider.TryGetMeetingTitle(
+        var firstLookup = Task.Factory.StartNew(() => provider.TryGetMeetingTitle(
             MeetingPlatform.Teams,
             DateTimeOffset.Parse("2026-03-21T13:00:00Z"),
-            DateTimeOffset.Parse("2026-03-21T13:30:00Z")));
+            DateTimeOffset.Parse("2026-03-21T13:30:00Z")), CancellationToken.None,
+            TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
         Assert.True(firstCallObserved.Wait(TimeSpan.FromSeconds(10)));
 
-        var secondLookup = Task.Run(() => provider.TryGetMeetingTitle(
-            MeetingPlatform.Teams,
-            DateTimeOffset.Parse("2026-03-21T15:00:00Z"),
-            DateTimeOffset.Parse("2026-03-21T15:30:00Z")));
+        var secondLookup = Task.Factory.StartNew(() =>
+        {
+            secondCallStarted.Set();
+            return provider.TryGetMeetingTitle(MeetingPlatform.Teams,
+                DateTimeOffset.Parse("2026-03-21T15:00:00Z"), DateTimeOffset.Parse("2026-03-21T15:30:00Z"));
+        }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-        await Task.Delay(150);
-
-        Assert.Equal(1, source.CallCount);
-
-        release.Set();
+        try
+        {
+            Assert.True(secondCallStarted.Wait(TimeSpan.FromSeconds(10)));
+            Thread.Sleep(150);
+            Assert.Equal(1, source.CallCount);
+        }
+        finally { release.Set(); }
 
         var candidates = await Task.WhenAll(firstLookup, secondLookup);
 
