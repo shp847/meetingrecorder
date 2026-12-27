@@ -126,7 +126,7 @@ internal static class OneDriveAudioRetention
         attributes = info.Attributes;
         var state = CfGetPlaceholderStateFromAttributeTag(info.Attributes, info.ReparseTag);
         var synced = state != uint.MaxValue && (state & (Placeholder | InSync)) == (Placeholder | InSync);
-        if (!synced) report?.Invoke($"placeholder-state-0x{state:X8}");
+        if (!synced) report?.Invoke($"placeholder-state-0x{state:X8}-attributes-0x{info.Attributes:X8}-tag-0x{info.ReparseTag:X8}");
         return synced;
     }
 
