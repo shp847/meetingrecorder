@@ -3567,8 +3567,9 @@ public partial class MainWindow : Window
         _backgroundRecoverySequenceInProgress = true;
         try
         {
-            if (AutomaticCleanupDiskSpacePolicy.ShouldPause(_liveConfig.Current.WorkDir, CleanupAvailableBytesForTesting))
-                await TryRunPublishedWorkCleanupAsync();
+            // Give retention an idle opportunity before cloud recovery can queue
+            // another recovery pass and temporarily block cleanup.
+            await TryRunPublishedWorkCleanupAsync();
             await TryRunTranscriptOnlyRecoveryAsync();
             await TryResumeStagedPartialRecoveryAsync();
             await TryRunCloudRecoveryCycleAsync();
