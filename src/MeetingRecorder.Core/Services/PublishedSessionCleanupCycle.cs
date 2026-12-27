@@ -9,16 +9,18 @@ namespace MeetingRecorder.Core.Services;
 internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
 {
     private string? _lastSession;
+    private bool? _lastSessionPartial;
+    private long? _lastSessionBytes;
     private string? _workRoot;
     private string? _lastManifestlessStem;
     private long? _lastManifestlessBytes;
     private bool? _manifestlessPressure;
     private bool? _sessionPressure;
-    private const int SessionOrderVersion = 1;
+    private const int SessionOrderVersion = 2;
     private const int ManifestlessOrderVersion = 1;
     private sealed record Cursor(string? LastSession, string? LastManifestlessStem, bool? ManifestlessPressure = null,
         bool? SessionPressure = null, int SessionOrderVersion = 0, int ManifestlessOrderVersion = 0,
-        long? LastManifestlessBytes = null);
+        long? LastManifestlessBytes = null, bool? LastSessionPartial = null, long? LastSessionBytes = null);
 
     private static long PlaybackSize(MeetingOutputRecord record)
     {
@@ -29,24 +31,33 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
     internal static MeetingOutputRecord[] OrderManifestless(IEnumerable<MeetingOutputRecord> records) =>
         records.OrderByDescending(PlaybackSize).ThenBy(record => record.Stem, StringComparer.OrdinalIgnoreCase).ToArray();
 
-    internal static string[] OrderSessions(IEnumerable<string> sessions, IEnumerable<MeetingOutputRecord> records, bool lowSpace)
+    internal sealed record SessionOrder(string Path, bool IsPartial, long PlaybackBytes);
+
+    internal static SessionOrder[] OrderSessions(IEnumerable<string> sessions, IEnumerable<MeetingOutputRecord> records)
     {
         var linked = records.Where(record => !string.IsNullOrWhiteSpace(record.ManifestPath)).ToArray();
-        var partial = linked.Where(record => record.IsPartialRecovery).Select(record => record.ManifestPath!)
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var sizes = linked
+        var properties = linked
             .GroupBy(record => record.ManifestPath!, StringComparer.OrdinalIgnoreCase)
-            .ToDictionary(group => group.Key, group => group.Max(PlaybackSize), StringComparer.OrdinalIgnoreCase);
-        return sessions.OrderByDescending(session => partial.Contains(Path.Combine(session, "manifest.json")))
-            .ThenByDescending(session => lowSpace ? sizes.GetValueOrDefault(Path.Combine(session, "manifest.json")) : 0)
-            .ThenBy(session => session, StringComparer.OrdinalIgnoreCase).ToArray();
+            .ToDictionary(group => group.Key, group => (Partial: group.Any(record => record.IsPartialRecovery),
+                Bytes: group.Max(PlaybackSize)), StringComparer.OrdinalIgnoreCase);
+        return sessions.Select(session =>
+            {
+                var value = properties.GetValueOrDefault(Path.Combine(session, "manifest.json"));
+                return new SessionOrder(session, value.Partial, value.Bytes);
+            })
+            .OrderByDescending(session => session.IsPartial)
+            .ThenByDescending(session => session.PlaybackBytes)
+            .ThenBy(session => session.Path, StringComparer.OrdinalIgnoreCase).ToArray();
     }
 
-    internal static int NextSession(string[] sessions, string? previous)
+    internal static int NextSession(SessionOrder[] sessions, string? previous, bool? wasPartial, long? previousBytes)
     {
-        if (previous is null || sessions.Length == 0) return 0;
-        var index = Array.FindIndex(sessions, path => string.Equals(path, previous, StringComparison.OrdinalIgnoreCase)) + 1;
-        return index >= sessions.Length ? 0 : index;
+        if (previous is null || wasPartial is null || previousBytes is null or < 0 || sessions.Length == 0) return 0;
+        var index = Array.FindIndex(sessions, session =>
+            session.IsPartial != wasPartial.Value ? wasPartial.Value && !session.IsPartial :
+            session.PlaybackBytes != previousBytes.Value ? session.PlaybackBytes < previousBytes.Value :
+            string.Compare(session.Path, previous, StringComparison.OrdinalIgnoreCase) > 0);
+        return index < 0 ? 0 : index;
     }
 
     internal static int NextManifestless(MeetingOutputRecord[] records, string? previous, long? previousBytes)
@@ -82,7 +93,10 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         {
             _workRoot = root;
             var cursor = ReadCursor(root);
-            _lastSession = cursor is { SessionOrderVersion: SessionOrderVersion, LastSession: { } name } ? Path.Combine(root, name) : null;
+            _lastSession = cursor is { SessionOrderVersion: SessionOrderVersion, LastSession: { } name,
+                LastSessionPartial: not null, LastSessionBytes: >= 0 } ? Path.Combine(root, name) : null;
+            _lastSessionPartial = _lastSession is null ? null : cursor!.LastSessionPartial;
+            _lastSessionBytes = _lastSession is null ? null : cursor!.LastSessionBytes;
             _lastManifestlessStem = cursor is { ManifestlessOrderVersion: ManifestlessOrderVersion, LastManifestlessBytes: >= 0 }
                 ? cursor.LastManifestlessStem : null;
             _lastManifestlessBytes = _lastManifestlessStem is null ? null : cursor!.LastManifestlessBytes;
@@ -132,11 +146,11 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                 }
             }
         }
-        if (_sessionPressure != lowSpace) { _lastSession = null; _sessionPressure = lowSpace; }
-        sessions = OrderSessions(sessions, catalog, lowSpace);
+        _sessionPressure = lowSpace;
+        var orderedSessions = OrderSessions(sessions, catalog);
         if (sessions.Length == 0) { _lastSession = null; return new(0, 0) { UnpinRequests = manifestlessUnpin, CloudDeletionRequests = manifestlessExpired, RetentionChecks = checks, RetentionCandidates = candidates, RetentionErrors = errors }; }
-        var start = NextSession(sessions, _lastSession);
-        var count = Math.Min(lowSpace && maximumSessions == 16 ? 128 : maximumSessions, sessions.Length);
+        var start = NextSession(orderedSessions, _lastSession, _lastSessionPartial, _lastSessionBytes);
+        var count = Math.Min(maximumSessions == 16 ? lowSpace ? 128 : 64 : maximumSessions, orderedSessions.Length);
         var pruned = 0; long bytes = 0; var unpin = manifestlessUnpin; var expired = manifestlessExpired;
         var restored = 0;
         var sessionBudget = Stopwatch.StartNew();
@@ -144,7 +158,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (!mayContinue() || i > 0 && sessionBudget.Elapsed >= TimeSpan.FromSeconds(10)) break;
-            var session = sessions[(start + i) % sessions.Length];
+            var orderedSession = orderedSessions[(start + i) % orderedSessions.Length];
+            var session = orderedSession.Path;
             try
             {
                 if ((File.GetAttributes(session) & FileAttributes.ReparsePoint) == 0)
@@ -177,6 +192,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                 ArgumentException or FormatException or System.Text.Json.JsonException)
             { errors++; /* Try another session; this one will be revisited on the next rotation. */ }
             _lastSession = session;
+            _lastSessionPartial = orderedSession.IsPartial;
+            _lastSessionBytes = orderedSession.PlaybackBytes;
             SaveCursor(root);
         }
         return new(pruned, bytes) { UnpinRequests = unpin, CloudDeletionRequests = expired, RetentionChecks = checks,
@@ -212,7 +229,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                 if (!TranscriptFirstRetention.IsOwnedPath(path) || !TranscriptFirstRetention.IsOwnedPath(temporary)) return;
                 File.WriteAllText(temporary, JsonSerializer.Serialize(new Cursor(
                     _lastSession is null ? null : Path.GetFileName(_lastSession), _lastManifestlessStem, _manifestlessPressure, _sessionPressure,
-                    SessionOrderVersion, ManifestlessOrderVersion, _lastManifestlessBytes)));
+                    SessionOrderVersion, ManifestlessOrderVersion, _lastManifestlessBytes, _lastSessionPartial, _lastSessionBytes)));
                 File.Move(temporary, path, true);
                 return;
             }
