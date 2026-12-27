@@ -38,7 +38,21 @@ internal static class OneDriveAudioRetention
                 if (!IsSynced(handle, out var attributes, report))
                 {
                     if (report is not null && GetFileInformationByHandle(handle, out var sample))
+                    {
                         report($"not-synced-sample-bytes-{((long)sample.FileSizeHigh << 32) | sample.FileSizeLow}");
+                        report($"not-synced-sample-id-{sample.VolumeSerialNumber:X8}-{sample.FileIndexHigh:X8}{sample.FileIndexLow:X8}");
+                        using var readHandle = CreateFile(path, readAttributes, (uint)(FileShare.ReadWrite | FileShare.Delete),
+                            IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
+                        if (!readHandle.IsInvalid)
+                        {
+                            report(IsSynced(readHandle, out _) ? "read-handle-synced" : "read-handle-not-synced");
+                            if (GetFileInformationByHandle(readHandle, out var readInfo))
+                                report(sample.VolumeSerialNumber == readInfo.VolumeSerialNumber &&
+                                    sample.FileIndexHigh == readInfo.FileIndexHigh && sample.FileIndexLow == readInfo.FileIndexLow
+                                    ? "read-handle-same-file" : "read-handle-different-file");
+                        }
+                        else report("read-handle-open-failed");
+                    }
                     report?.Invoke("not-synced");
                     return 0;
                 }

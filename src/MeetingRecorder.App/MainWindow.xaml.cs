@@ -3589,6 +3589,8 @@ public partial class MainWindow : Window
             {
                 if (outcome.StartsWith("not-synced-sample-bytes-", StringComparison.Ordinal) &&
                     cloudOutcomes.Keys.Any(key => key.StartsWith("not-synced-sample-bytes-", StringComparison.Ordinal))) return;
+                if (outcome.StartsWith("not-synced-sample-id-", StringComparison.Ordinal) &&
+                    cloudOutcomes.Keys.Any(key => key.StartsWith("not-synced-sample-id-", StringComparison.Ordinal))) return;
                 cloudOutcomes[outcome] = cloudOutcomes.GetValueOrDefault(outcome) + 1;
             }
             var result = await Task.Run(() => _publishedSessionCleanupCycle.RunAsync(config.WorkDir, config.AudioOutputDir,
