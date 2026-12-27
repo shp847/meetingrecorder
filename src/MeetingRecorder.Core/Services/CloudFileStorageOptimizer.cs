@@ -11,9 +11,11 @@ internal static class CloudFileStorageOptimizer
 
     internal static bool IsLocalContentReadable(string path)
     {
-        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return false;
+        if (string.IsNullOrWhiteSpace(path)) return false;
         try
         {
+            using var visibility = CloudPlaceholderVisibility.Enter();
+            if ((!visibility.Available && OneDriveAudioRetention.IsUnderConfiguredRoot(path)) || !File.Exists(path)) return false;
             var attributes = File.GetAttributes(path);
             if (!TranscriptFirstRetention.IsFullyLocal(attributes)) return false;
             if (!TranscriptFirstRetention.IsOwnedPath(path)) return false;
@@ -34,8 +36,12 @@ internal static class CloudFileStorageOptimizer
 
         try
         {
+            using var visibility = CloudPlaceholderVisibility.Enter();
+            if (!visibility.Available && OneDriveAudioRetention.IsUnderConfiguredRoot(path)) return true;
             var attributes = File.GetAttributes(path);
-            return (attributes & (FileAttributes.ReparsePoint | FileAttributes.Offline)) != 0;
+            var fullyLocalPlaceholder = (attributes & FileAttributes.ReparsePoint) != 0 &&
+                OneDriveAudioRetention.IsFullyLocalPlaceholder(path);
+            return !MayReadLocalContent(attributes, fullyLocalPlaceholder);
         }
         catch (UnauthorizedAccessException)
         {

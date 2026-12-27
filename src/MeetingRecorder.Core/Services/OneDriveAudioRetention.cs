@@ -25,6 +25,8 @@ internal static class OneDriveAudioRetention
         {
             foreach (var path in paths)
             {
+                using var visibility = CloudPlaceholderVisibility.Enter();
+                if (!visibility.Available) { report?.Invoke("placeholder-visibility-unavailable"); return 0; }
                 checkAdmission();
                 if (!IsUnderConfiguredRoot(path)) { report?.Invoke("outside-onedrive"); return 0; }
                 const uint readAttributes = 0x80;
@@ -69,6 +71,8 @@ internal static class OneDriveAudioRetention
             var changed = 0;
             foreach (var handle in handles)
             {
+                using var visibility = CloudPlaceholderVisibility.Enter();
+                if (!visibility.Available) { report?.Invoke("placeholder-visibility-unavailable"); break; }
                 checkAdmission();
                 if (!IsSynced(handle, out var attributes, report) || (attributes & Pinned) != 0) { report?.Invoke("changed-before-request"); break; }
                 if (delete)
@@ -103,6 +107,8 @@ internal static class OneDriveAudioRetention
         if (!OperatingSystem.IsWindows() || !IsUnderConfiguredRoot(path)) return false;
         try
         {
+            using var visibility = CloudPlaceholderVisibility.Enter();
+            if (!visibility.Available) return false;
             using var handle = CreateFile(path, 0x80, (uint)(FileShare.ReadWrite | FileShare.Delete), IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
             return !handle.IsInvalid && IsSynced(handle, out _);
         }
@@ -114,6 +120,8 @@ internal static class OneDriveAudioRetention
         if (!OperatingSystem.IsWindows() || !IsUnderConfiguredRoot(path)) return false;
         try
         {
+            using var visibility = CloudPlaceholderVisibility.Enter();
+            if (!visibility.Available) return false;
             using var handle = CreateFile(path, 0x80, (uint)(FileShare.ReadWrite | FileShare.Delete), IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
             if (handle.IsInvalid || !GetFileInformationByHandleEx(handle, 9, out var info, 8)) return false;
             var state = CfGetPlaceholderStateFromAttributeTag(info.Attributes, info.ReparseTag);
@@ -128,6 +136,8 @@ internal static class OneDriveAudioRetention
     {
         identity = string.Empty;
         if (!OperatingSystem.IsWindows()) return false;
+        using var visibility = CloudPlaceholderVisibility.Enter();
+        if (!visibility.Available) return false;
         using var handle = CreateFile(path, 0x80, (uint)(FileShare.ReadWrite | FileShare.Delete), IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
         if (handle.IsInvalid || !GetFileInformationByHandle(handle, out var info) ||
             info.FileIndexHigh == 0 && info.FileIndexLow == 0) return false;

@@ -26,6 +26,8 @@ internal static class CloudRecoveryEnvironment
     internal static RecoveryFileObservation Observe(string path)
     {
         if (!OperatingSystem.IsWindows()) return new(RecoveryFileKind.Unavailable, 0, default);
+        using var visibility = CloudPlaceholderVisibility.Enter();
+        if (!visibility.Available) return new(RecoveryFileKind.Unavailable, 0, default);
         var handle = FindFirstFile(path, out var data);
         if (handle == new IntPtr(-1)) return new(RecoveryFileKind.Unavailable, 0, default);
         try
