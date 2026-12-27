@@ -341,6 +341,8 @@ Automatic cleanup tracks pending, queued, processing, completed, failed, and man
 
 Cleanup can discover and dispatch safe work while Home is open. It respects the configured worker limits, pauses for recording and recovery, and runs one cleanup item at a time during ordinary daytime use. Cleanup Review shows items needing attention by default; select **Show all suggestions and automatic work** to see the rest. Fixes with incomplete recovery files, and speaker-label suggestions with unreadable transcript segments, require review instead of entering the automatic queue. Automatic merge receipts use bounded, filesystem-safe identifiers.
 
+When the work drive has less than 20 GiB free, new optional automatic cleanup batches wait while active work finishes. At the next idle opportunity, published-audio retention is checked first; automatic batches resume when the work drive has at least 20 GiB free. An unavailable work-drive measurement also pauses new automatic batches.
+
 Split-meeting cleanup keeps the normal two-minute merge limit. It can bridge up to five minutes only for Teams fragments whose preserved manifests contain the exact same specific meeting title and window identity, with at least one fragment no longer than three minutes; longer recurring calls remain separate.
 
 Meeting list refreshes, cleanup analysis, and dropped-audio import are metadata-first for OneDrive-backed folders: the app uses manifest end times when available and skips offline or reparse-point audio files so Files On-Demand placeholders stay dehydrated. The meeting list does not open OneDrive audio solely to calculate duration; older recordings without an end time may show no duration.

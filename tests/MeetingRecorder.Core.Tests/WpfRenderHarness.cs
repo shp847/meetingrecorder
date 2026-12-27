@@ -494,6 +494,7 @@ internal static class WpfRenderHarness
         var logger = new FileLogWriter(Path.Combine(rootDirectory, "logs", "wpf-harness.log"));
         var window = new MainWindow(liveConfig, logger)
         {
+            CleanupAvailableBytesForTesting = _ => long.MaxValue,
             Width = logicalWidth,
             Height = logicalHeight,
             WindowStartupLocation = WindowStartupLocation.Manual,

@@ -299,6 +299,7 @@ public partial class MainWindow : Window
     private IInputElement? _meetingsToolsFocusReturn;
     private bool _meetingsPreferencesLoaded;
     private bool _isRebuildingMeetingSelection;
+    internal Func<string, long>? CleanupAvailableBytesForTesting { get; set; }
     private bool IsShutdownRequested => _shutdownInProgress || _lifetimeCts.IsCancellationRequested;
 
     public MainWindow(LiveAppConfig liveConfig, FileLogWriter logger)
@@ -1106,6 +1107,8 @@ public partial class MainWindow : Window
             snapshot.RunState == ProcessingQueueRunState.Idle)
         {
             _ = TryInstallAvailableUpdateIfIdleAsync("processing idle", _lifetimeCts.Token);
+            if (AutomaticCleanupDiskSpacePolicy.ShouldPause(_liveConfig.Current.WorkDir, CleanupAvailableBytesForTesting))
+                _ = RunBackgroundRecoverySequenceAsync();
         }
         if (previousSnapshot.RunState == ProcessingQueueRunState.Idle &&
             snapshot.RunState != ProcessingQueueRunState.Idle)
@@ -3375,6 +3378,7 @@ public partial class MainWindow : Window
 
     private void TryScheduleMeetingCleanupAutomaticBatchRefill(DateTimeOffset nowUtc)
     {
+        if (AutomaticCleanupDiskSpacePolicy.ShouldPause(_liveConfig.Current.WorkDir, CleanupAvailableBytesForTesting)) return;
         var maximumOutstanding = GetMaximumOutstandingCleanupWorkCount();
         var outstandingCleanupCount = _meetingCleanupWorkLedgerService.GetEntries()
             .Count(entry => entry.State is CleanupWorkState.Queued or CleanupWorkState.Processing);
@@ -3560,6 +3564,8 @@ public partial class MainWindow : Window
         _backgroundRecoverySequenceInProgress = true;
         try
         {
+            if (AutomaticCleanupDiskSpacePolicy.ShouldPause(_liveConfig.Current.WorkDir, CleanupAvailableBytesForTesting))
+                await TryRunPublishedWorkCleanupAsync();
             await TryRunTranscriptOnlyRecoveryAsync();
             await TryResumeStagedPartialRecoveryAsync();
             await TryRunCloudRecoveryCycleAsync();
@@ -14615,6 +14621,11 @@ public partial class MainWindow : Window
         CancellationToken cancellationToken,
         AutomationCatalogSnapshot automationSnapshot)
     {
+        if (AutomaticCleanupDiskSpacePolicy.ShouldPause(_liveConfig.Current.WorkDir, CleanupAvailableBytesForTesting))
+        {
+            RecordCleanupSchedulerDispatchDetail("Automatic cleanup is waiting for 20 GiB of free work-drive space. Audio retention will keep checking.");
+            return;
+        }
         var maximumOutstanding = GetMaximumOutstandingCleanupWorkCount();
         var outstandingCleanupCount = _meetingCleanupWorkLedgerService.GetEntries()
             .Count(entry => entry.State is CleanupWorkState.Queued or CleanupWorkState.Processing);
