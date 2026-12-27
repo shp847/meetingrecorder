@@ -13,8 +13,9 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
     private string? _lastManifestlessStem;
     private bool? _manifestlessPressure;
     private bool? _sessionPressure;
+    private const int SessionOrderVersion = 1;
     private sealed record Cursor(string? LastSession, string? LastManifestlessStem, bool? ManifestlessPressure = null,
-        bool? SessionPressure = null);
+        bool? SessionPressure = null, int SessionOrderVersion = 0);
 
     private static long PlaybackSize(MeetingOutputRecord record)
     {
@@ -31,12 +32,22 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
 
     internal static string[] OrderSessions(IEnumerable<string> sessions, IEnumerable<MeetingOutputRecord> records, bool lowSpace)
     {
-        if (!lowSpace) return sessions.Order(StringComparer.OrdinalIgnoreCase).ToArray();
-        var sizes = records.Where(record => !string.IsNullOrWhiteSpace(record.ManifestPath))
+        var linked = records.Where(record => !string.IsNullOrWhiteSpace(record.ManifestPath)).ToArray();
+        var partial = linked.Where(record => record.IsPartialRecovery).Select(record => record.ManifestPath!)
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var sizes = linked
             .GroupBy(record => record.ManifestPath!, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => group.Max(PlaybackSize), StringComparer.OrdinalIgnoreCase);
-        return sessions.OrderByDescending(session => sizes.GetValueOrDefault(Path.Combine(session, "manifest.json")))
+        return sessions.OrderByDescending(session => partial.Contains(Path.Combine(session, "manifest.json")))
+            .ThenByDescending(session => lowSpace ? sizes.GetValueOrDefault(Path.Combine(session, "manifest.json")) : 0)
             .ThenBy(session => session, StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    internal static int NextSession(string[] sessions, string? previous)
+    {
+        if (previous is null || sessions.Length == 0) return 0;
+        var index = Array.FindIndex(sessions, path => string.Equals(path, previous, StringComparison.OrdinalIgnoreCase)) + 1;
+        return index >= sessions.Length ? 0 : index;
     }
 
     internal static int NextManifestless(MeetingOutputRecord[] records, string? previous, bool lowSpace)
@@ -65,7 +76,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         {
             _workRoot = root;
             var cursor = ReadCursor(root);
-            _lastSession = cursor?.LastSession is { } name ? Path.Combine(root, name) : null;
+            _lastSession = cursor is { SessionOrderVersion: SessionOrderVersion, LastSession: { } name } ? Path.Combine(root, name) : null;
             _lastManifestlessStem = cursor?.LastManifestlessStem;
             _manifestlessPressure = cursor?.ManifestlessPressure;
             _sessionPressure = cursor?.SessionPressure;
@@ -114,11 +125,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         if (_sessionPressure != lowSpace) { _lastSession = null; _sessionPressure = lowSpace; }
         sessions = OrderSessions(sessions, catalog, lowSpace);
         if (sessions.Length == 0) { _lastSession = null; return new(0, 0) { UnpinRequests = manifestlessUnpin, CloudDeletionRequests = manifestlessExpired, RetentionChecks = checks, RetentionCandidates = candidates, RetentionErrors = errors }; }
-        var start = _lastSession is null ? 0 : lowSpace
-            ? Array.FindIndex(sessions, path => string.Equals(path, _lastSession, StringComparison.OrdinalIgnoreCase)) + 1
-            : Array.FindIndex(sessions, path => string.Compare(path, _lastSession, StringComparison.OrdinalIgnoreCase) > 0);
-        if (start >= sessions.Length) start = 0;
-        if (start < 0) start = 0;
+        var start = NextSession(sessions, _lastSession);
         var count = Math.Min(lowSpace && maximumSessions == 16 ? 128 : maximumSessions, sessions.Length);
         var pruned = 0; long bytes = 0; var unpin = manifestlessUnpin; var expired = manifestlessExpired;
         var restored = 0;
@@ -194,7 +201,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
             {
                 if (!TranscriptFirstRetention.IsOwnedPath(path) || !TranscriptFirstRetention.IsOwnedPath(temporary)) return;
                 File.WriteAllText(temporary, JsonSerializer.Serialize(new Cursor(
-                    _lastSession is null ? null : Path.GetFileName(_lastSession), _lastManifestlessStem, _manifestlessPressure, _sessionPressure)));
+                    _lastSession is null ? null : Path.GetFileName(_lastSession), _lastManifestlessStem, _manifestlessPressure, _sessionPressure, SessionOrderVersion)));
                 File.Move(temporary, path, true);
                 return;
             }
