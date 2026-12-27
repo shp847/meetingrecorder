@@ -7,6 +7,7 @@ namespace MeetingRecorder.Core.Services;
 internal static class TranscriptFirstRetention
 {
     internal const long LowSpaceBytes = 5L * 1024 * 1024 * 1024;
+    internal const long PressureEvictionBytes = 20L * 1024 * 1024 * 1024;
     // Windows can mark partially present files for recall without setting Offline.
     private const FileAttributes RecallOnOpen = (FileAttributes)0x00040000;
     private const FileAttributes RecallOnDataAccess = (FileAttributes)0x00400000;
@@ -19,6 +20,15 @@ internal static class TranscriptFirstRetention
 
     internal static bool CanProcessPlaybackParts(int present, int expected, bool expire, bool expiryStarted) =>
         present == expected || expire && expiryStarted;
+
+    internal static bool EligibleForPressureEviction(DateTimeOffset meetingDate, DateTimeOffset now,
+        IReadOnlyList<string> playback, Func<string, long> availableFreeBytes)
+    {
+        if (!HasExpired(meetingDate, now, 30) || playback.Count == 0 ||
+            availableFreeBytes(playback[0]) >= PressureEvictionBytes) return false;
+        return playback.All(path => File.Exists(path) &&
+            HasExpired(new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero), now, 30));
+    }
 
     internal static async Task<PublishedSessionWorkCleanupResult> RunAsync(SessionManifestStore store, string manifestPath,
         AppConfig config, Func<bool> mayContinue, Func<MeetingSessionManifest, bool> terminalFailure,
@@ -153,7 +163,9 @@ internal static class TranscriptFirstRetention
         }
 
         var expire = HasExpired(verifiedAt, now, 120);
-        if (!expire && !HasExpired(verifiedAt, now, 30)) return result;
+        if (!expire && !HasExpired(verifiedAt, now, 30) &&
+            !EligibleForPressureEviction(manifest.EndedAtUtc ?? manifest.StartedAtUtc, now, playback,
+                availableFreeBytes ?? (path => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))!).AvailableFreeSpace))) return result;
         var archive = MeetingCleanupExecutionService.GetArchiveRoot(AppDataPaths.GetManagedRecordingsRoot());
         if (MeetingRecoverySourceInspector.InputsWithinRoots([audio], [archive])) return result;
         var present = playback.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();

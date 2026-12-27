@@ -38,7 +38,8 @@ internal static class ManifestlessAudioRetention
 
     internal static async Task<PublishedSessionWorkCleanupResult> RunAsync(MeetingOutputRecord meeting, AppConfig config,
         Func<bool> mayContinue, CancellationToken token, Func<string, bool>? isOneDrive = null,
-        Func<IReadOnlyList<string>, bool, Action, Func<Task>?, Task<int>>? applyCloud = null)
+        Func<IReadOnlyList<string>, bool, Action, Func<Task>?, Task<int>>? applyCloud = null,
+        Func<string, long>? availableFreeBytes = null)
     {
         isOneDrive ??= OneDriveAudioRetention.IsUnderConfiguredRoot;
         applyCloud ??= OneDriveAudioRetention.ApplyAsync;
@@ -139,7 +140,12 @@ internal static class ManifestlessAudioRetention
 
         var now = DateTimeOffset.UtcNow;
         var expire = TranscriptFirstRetention.HasExpired(state.VerifiedAtUtc, now, 120);
-        if (!expire && !TranscriptFirstRetention.HasExpired(state.VerifiedAtUtc, now, 30)) return PublishedSessionWorkCleanupResult.Empty;
+        var meetingEnd = meeting.Duration is { } duration && duration > TimeSpan.Zero
+            ? meeting.StartedAtUtc + duration : meeting.StartedAtUtc;
+        if (!expire && !TranscriptFirstRetention.HasExpired(state.VerifiedAtUtc, now, 30) &&
+            !TranscriptFirstRetention.EligibleForPressureEviction(meetingEnd, now, playback,
+                availableFreeBytes ?? (path => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))!).AvailableFreeSpace)))
+            return PublishedSessionWorkCleanupResult.Empty;
         if (expire && new[] { markdown, json, ready }.Any(path => OneDriveAudioRetention.IsUnderConfiguredRoot(path) && !OneDriveAudioRetention.IsSynced(path)))
             return PublishedSessionWorkCleanupResult.Empty;
         void CheckAdmission()

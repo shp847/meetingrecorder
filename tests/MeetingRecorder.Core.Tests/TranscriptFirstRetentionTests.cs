@@ -7,6 +7,77 @@ namespace MeetingRecorder.Core.Tests;
 
 public sealed class TranscriptFirstRetentionTests
 {
+    [Theory]
+    [InlineData(false, true, false, false, true)]
+    [InlineData(true, true, false, false, true)]
+    [InlineData(false, false, false, false, false)]
+    [InlineData(true, false, false, false, false)]
+    [InlineData(false, true, true, false, false)]
+    [InlineData(true, true, true, false, false)]
+    [InlineData(false, true, false, true, false)]
+    public async Task LowSpaceEvictsOldVerifiedAudioWithoutExpiringCloudCopy(bool manifestless, bool lowSpace, bool replaced, bool held, bool expected)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        using var scope = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
+        try
+        {
+            var work = Path.Combine(root, "work");
+            var session = Path.Combine(work, "session");
+            var audioRoot = Path.Combine(root, "audio");
+            var transcriptRoot = Path.Combine(root, "transcripts");
+            var sidecars = ArtifactPathBuilder.BuildTranscriptSidecarRoot(transcriptRoot);
+            foreach (var directory in new[] { session, audioRoot, sidecars }) Directory.CreateDirectory(directory);
+            var builder = new ArtifactPathBuilder();
+            var now = DateTimeOffset.UtcNow;
+            var started = now.AddDays(-45);
+            var manifest = new MeetingSessionManifest { SessionId = "session", DetectedTitle = "Old meeting",
+                StartedAtUtc = started, EndedAtUtc = started.AddHours(1), Platform = MeetingPlatform.Manual,
+                State = SessionState.Published };
+            var stem = builder.BuildFileStem(manifest.Platform, manifest.StartedAtUtc, manifest.DetectedTitle);
+            var audio = Path.Combine(audioRoot, stem + ".wav");
+            var markdown = Path.Combine(transcriptRoot, stem + ".md");
+            var json = Path.Combine(sidecars, stem + ".json");
+            var ready = Path.Combine(sidecars, stem + ".ready");
+            using (var writer = new NAudio.Wave.WaveFileWriter(audio, new NAudio.Wave.WaveFormat(16000, 16, 1))) writer.WriteSample(0.1f);
+            if (!replaced) File.SetLastWriteTimeUtc(audio, started.UtcDateTime);
+            await File.WriteAllTextAsync(markdown, "- Session ID: session\n\nKeep these words.");
+            await File.WriteAllTextAsync(json, """{"sessionId":"session","segments":[{"text":"Keep these words."}]}""");
+            await File.WriteAllTextAsync(ready, "ready");
+            var config = new AppConfig { WorkDir = work, AudioOutputDir = audioRoot, TranscriptOutputDir = transcriptRoot };
+            var requested = 0;
+            Task<int> Apply(IReadOnlyList<string> files, bool delete, Action check, Func<Task>? beforeDelete)
+            {
+                Assert.False(delete);
+                Assert.Null(beforeDelete);
+                Assert.Equal(audio, Assert.Single(files));
+                requested++;
+                return Task.FromResult(1);
+            }
+            long Free(string _) => lowSpace ? 0 : 30L * 1024 * 1024 * 1024;
+            if (manifestless)
+            {
+                var meeting = new MeetingOutputRecord(stem, "Old meeting", started, MeetingPlatform.Manual,
+                    TimeSpan.FromHours(1), audio, markdown, json, ready, null, null, [], false, null);
+                await ManifestlessAudioRetention.RunAsync(meeting, config, () => true, CancellationToken.None,
+                    _ => true, Apply, Free);
+            }
+            else
+            {
+                var store = new SessionManifestStore(builder);
+                var path = Path.Combine(session, "manifest.json");
+                await store.SaveAsync(manifest, path);
+                if (held) await File.WriteAllTextAsync(Path.Combine(session, "keep-audio"), "");
+                await TranscriptFirstRetention.RunAsync(store, path, config, () => true, _ => false, CancellationToken.None,
+                    Free, _ => true, Apply);
+                Assert.Null((await store.LoadAsync(path)).PlaybackAudioExpiryStartedAtUtc);
+            }
+            Assert.Equal(expected ? 1 : 0, requested);
+            Assert.True(File.Exists(audio));
+            Assert.True(File.Exists(markdown));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task TranscriptVerificationSkipsContentThatIsNotFullyLocal()
     {
