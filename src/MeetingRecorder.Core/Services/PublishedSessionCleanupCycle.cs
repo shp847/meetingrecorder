@@ -15,7 +15,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
 
     internal async Task<PublishedSessionWorkCleanupResult> RunAsync(string workDir, string outputDir,
         Func<bool> mayContinue, CancellationToken cancellationToken, int maximumSessions = 16,
-        AppConfig? retentionConfig = null, Func<MeetingSessionManifest, bool>? terminalFailure = null)
+        AppConfig? retentionConfig = null, Func<MeetingSessionManifest, bool>? terminalFailure = null,
+        Func<string, long>? availableFreeBytes = null)
     {
         ArgumentNullException.ThrowIfNull(mayContinue);
         if (maximumSessions <= 0) throw new ArgumentOutOfRangeException(nameof(maximumSessions));
@@ -23,6 +24,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         if (!mayContinue() || string.IsNullOrWhiteSpace(workDir) || !Directory.Exists(workDir))
             return PublishedSessionWorkCleanupResult.Empty;
         var root = Path.GetFullPath(workDir);
+        var lowSpace = retentionConfig is not null &&
+            (availableFreeBytes?.Invoke(root) ?? new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace) < 20L * 1024 * 1024 * 1024;
         if (!string.Equals(root, _workRoot, StringComparison.OrdinalIgnoreCase))
         {
             _workRoot = root;
@@ -47,7 +50,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     record => string.Compare(record.Stem, _lastManifestlessStem, StringComparison.OrdinalIgnoreCase) > 0);
                 if (next < 0) next = 0;
                 var budget = Stopwatch.StartNew();
-                for (var i = 0; i < Math.Min(8, records.Length); i++)
+                for (var i = 0; i < Math.Min(lowSpace ? 64 : 8, records.Length); i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     if (!mayContinue() || i > 0 && budget.Elapsed >= TimeSpan.FromSeconds(10)) break;
@@ -69,7 +72,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         if (sessions.Length == 0) { _lastSession = null; return new(0, 0) { UnpinRequests = manifestlessUnpin, CloudDeletionRequests = manifestlessExpired }; }
         var start = _lastSession is null ? 0 : Array.FindIndex(sessions, path => string.Compare(path, _lastSession, StringComparison.OrdinalIgnoreCase) > 0);
         if (start < 0) start = 0;
-        var count = Math.Min(maximumSessions, sessions.Length);
+        var count = Math.Min(lowSpace && maximumSessions == 16 ? 128 : maximumSessions, sessions.Length);
         var pruned = 0; long bytes = 0; var unpin = manifestlessUnpin; var expired = manifestlessExpired;
         var sessionBudget = Stopwatch.StartNew();
         for (var i = 0; i < count; i++)
