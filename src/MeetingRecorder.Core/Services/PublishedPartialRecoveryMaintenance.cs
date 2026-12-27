@@ -11,6 +11,7 @@ internal static class PublishedPartialRecoveryMaintenance
     private const int AssessmentVersion = 1;
     private const int MaxReceiptBytes = 1024 * 1024;
     private const long MaxAudioBytesPerPass = 256L * 1024 * 1024;
+    private static readonly TimeSpan TerminalReassessmentInterval = TimeSpan.FromDays(1);
     private enum Outcome { ClosedWithGaps, ReviewNeeded, WaitingForLocalCopy, ArtifactRestored }
     private enum RestoreResult { Restored, WaitForSpace, Invalid }
     private sealed record Assessment(int Version, string Evidence, Outcome Outcome, DateTimeOffset CheckedAtUtc,
@@ -39,7 +40,8 @@ internal static class PublishedPartialRecoveryMaintenance
         Func<string, bool>? isCloudOnly = null,
         Func<string, string, Action, CancellationToken, Task<ICloudComparisonLease?>>? acquireCloudProof = null,
         Func<CloudHydrationIntent.Record, CancellationToken, Task<CloudHydrationIntent.RestoreDecision>>? restoreCloudIntent = null,
-        Func<bool>? externalWorkerRunning = null)
+        Func<bool>? externalWorkerRunning = null,
+        Func<DateTimeOffset>? utcNow = null)
     {
         var workerRunning = externalWorkerRunning ?? HasWorkerProcess;
         if (!mayContinue() || workerRunning() || !MeetingRecoverySourceInspector.InputsWithinRoots([manifestPath], [config.WorkDir]) ||
@@ -91,11 +93,13 @@ internal static class PublishedPartialRecoveryMaintenance
         var fingerprint = Observe(evidence, token);
         var previous = await ReadLocalAsync<Assessment>(assessmentPath, token);
         var pendingCloudRestore = CloudHydrationIntent.Exists(sessionRoot);
+        var now = (utcNow ?? (() => DateTimeOffset.UtcNow))();
         if (!pendingCloudRestore && previous is { Version: AssessmentVersion } && previous.Evidence == fingerprint &&
-            previous.Outcome is Outcome.ClosedWithGaps or Outcome.ReviewNeeded)
+            previous.Outcome is Outcome.ClosedWithGaps or Outcome.ReviewNeeded &&
+            previous.CheckedAtUtc <= now && now - previous.CheckedAtUtc < TerminalReassessmentInterval)
             return PublishedSessionWorkCleanupResult.Empty;
         if (!pendingCloudRestore && previous is { Version: AssessmentVersion, Outcome: Outcome.WaitingForLocalCopy } &&
-            previous.Evidence == fingerprint && previous.CheckedAtUtc.AddMinutes(30) > DateTimeOffset.UtcNow)
+            previous.Evidence == fingerprint && previous.CheckedAtUtc <= now && now - previous.CheckedAtUtc < TimeSpan.FromMinutes(30))
             return PublishedSessionWorkCleanupResult.Empty;
 
         void CheckIdle()
@@ -108,7 +112,7 @@ internal static class PublishedPartialRecoveryMaintenance
         {
             CheckIdle();
             var state = new Assessment(AssessmentVersion, Observe(evidence, token), outcome,
-                DateTimeOffset.UtcNow, detail, (previous?.BytesReclaimed ?? 0) + bytes, nextItem);
+                (utcNow ?? (() => DateTimeOffset.UtcNow))(), detail, (previous?.BytesReclaimed ?? 0) + bytes, nextItem);
             var temp = assessmentPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
             try
             {

@@ -10,6 +10,60 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class PublishedPartialRecoveryMaintenanceTests
 {
     [Fact]
+    public async Task UnchangedTerminalAssessmentIsRetriedAfterOneDayWithoutChangingAudio()
+    {
+        using var fixture = new Publication();
+        using var app = AppDataPaths.PushTestAppRoot(fixture.AppRoot);
+        await fixture.CreateAsync("hold");
+        var audio = await File.ReadAllBytesAsync(fixture.StagedPart);
+        var start = DateTimeOffset.UtcNow;
+        await fixture.RunAtAsync(start);
+        Assert.Equal(start, await fixture.AssessedAtAsync());
+        await fixture.RunAtAsync(start.AddHours(23));
+        Assert.Equal(start, await fixture.AssessedAtAsync());
+        await fixture.RunAtAsync(start.AddDays(1));
+        Assert.Equal(start.AddDays(1), await fixture.AssessedAtAsync());
+        Assert.Equal(audio, await File.ReadAllBytesAsync(fixture.StagedPart));
+    }
+
+    [Fact]
+    public async Task BackwardClockChangeDoesNotLeaveTerminalAssessmentStuck()
+    {
+        using var fixture = new Publication();
+        using var app = AppDataPaths.PushTestAppRoot(fixture.AppRoot);
+        await fixture.CreateAsync("hold");
+        var start = DateTimeOffset.UtcNow;
+        await fixture.RunAtAsync(start);
+        await fixture.RunAtAsync(start.AddHours(-1));
+        Assert.Equal(start.AddHours(-1), await fixture.AssessedAtAsync());
+        Assert.True(File.Exists(fixture.StagedPart));
+    }
+
+    [Fact]
+    public async Task PeriodicRetryCanHealAReviewWhenEvidenceMetadataDidNotChange()
+    {
+        using var fixture = new Publication();
+        using var app = AppDataPaths.PushTestAppRoot(fixture.AppRoot);
+        await fixture.CreateAsync("matching");
+        var original = await File.ReadAllTextAsync(fixture.Json);
+        var temporarilyDifferent = original.Replace("microphone", "MicrophonE", StringComparison.Ordinal);
+        Assert.NotEqual(original, temporarilyDifferent);
+        await File.WriteAllTextAsync(fixture.Json, temporarilyDifferent);
+        var writeTime = File.GetLastWriteTimeUtc(fixture.Json);
+        var start = DateTimeOffset.UtcNow;
+        Assert.Equal(0, (await fixture.RunAtAsync(start)).BytesReclaimed);
+        Assert.True(File.Exists(fixture.StagedPart));
+
+        await File.WriteAllTextAsync(fixture.Json, original);
+        File.SetLastWriteTimeUtc(fixture.Json, writeTime);
+        Assert.Equal(0, (await fixture.RunAtAsync(start.AddHours(23))).BytesReclaimed);
+        Assert.True(File.Exists(fixture.StagedPart));
+        Assert.True((await fixture.RunAtAsync(start.AddDays(1))).BytesReclaimed > 0);
+        Assert.False(File.Exists(fixture.StagedPart));
+        Assert.Equal(original, await File.ReadAllTextAsync(fixture.Json));
+    }
+
+    [Fact]
     public async Task OlderWorkerProcessDefersCleanup()
     {
         using var fixture = new Publication();
@@ -308,6 +362,15 @@ public sealed class PublishedPartialRecoveryMaintenanceTests
 
         public Task<PublishedSessionWorkCleanupResult> RunAsync() => PublishedPartialRecoveryMaintenance.RunAsync(
             _store, Manifest, Config, () => true, CancellationToken.None, (_, _) => true);
+
+        public Task<PublishedSessionWorkCleanupResult> RunAtAsync(DateTimeOffset now) => PublishedPartialRecoveryMaintenance.RunAsync(
+            _store, Manifest, Config, () => true, CancellationToken.None, (_, _) => true, utcNow: () => now);
+
+        public async Task<DateTimeOffset> AssessedAtAsync()
+        {
+            using var document = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(Processing, "published-partial-assessment.json")));
+            return document.RootElement.GetProperty("CheckedAtUtc").GetDateTimeOffset();
+        }
 
         public Task<PublishedSessionWorkCleanupResult> RunWithWorkerDetectionAsync(Func<bool> running) => PublishedPartialRecoveryMaintenance.RunAsync(
             _store, Manifest, Config, () => true, CancellationToken.None, (_, _) => true, externalWorkerRunning: running);
