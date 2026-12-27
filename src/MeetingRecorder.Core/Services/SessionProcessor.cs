@@ -186,7 +186,9 @@ public sealed class SessionProcessor
                 processingRoot,
                 stem,
                 WaveChunkMerger,
-                cancellationToken);
+                cancellationToken,
+                ManifestStore,
+                config);
             sourceAudioPath = input.AudioPath;
             activeImportJob = await MarkImportedJobProcessingAsync(input, cancellationToken);
             if (input.Kind == SessionProcessingInputKind.ImportedAudio &&
@@ -199,7 +201,7 @@ public sealed class SessionProcessor
                 await ManifestStore.SaveAsync(manifest, manifestPath, cancellationToken);
             }
         }
-        catch (Exception exception) when (exception is not OperationCanceledException)
+        catch (Exception exception) when (exception is not (OperationCanceledException or ImportedWorkRestageDeferredException or ImportedWorkRestageReviewException))
         {
             var now = DateTimeOffset.UtcNow;
             manifest = manifest with
@@ -809,6 +811,30 @@ public sealed class SessionProcessor
                 cancellationToken);
         }
 
+        var sessionRoot = Path.GetDirectoryName(manifestPath)
+            ?? throw new InvalidOperationException("Manifest path must include a session directory.");
+        if (manifest.ImportedSourceAudio is not null && ImportedWorkRetentionReceipt.Exists(sessionRoot))
+        {
+            var jobPath = Path.Combine(sessionRoot, "import-job.json");
+            ExternalAudioImportJobLoadResult? loaded = null;
+            try { loaded = await new ExternalAudioImportJobStore(jobPath).LoadAsync(cancellationToken); }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            { throw new ImportedWorkRestageDeferredException(); }
+            catch (Exception error) when (error is System.Text.Json.JsonException or InvalidOperationException) { }
+            var job = loaded?.Job;
+            if (job is null || !loaded!.Schema.CanRead || string.IsNullOrWhiteSpace(manifest.MergedAudioPath))
+                await ThrowStageBlockedAsync(manifestPath, manifest, stage,
+                    "The retained import needs review before this stage can run.", cancellationToken);
+            var restored = await ImportedWorkRestager.TryRestoreAsync(ManifestStore, manifest, job!, manifestPath,
+                manifest.MergedAudioPath!, config, cancellationToken);
+            if (restored.Outcome == ImportedWorkRestager.Outcome.Deferred)
+                throw new ImportedWorkRestageDeferredException();
+            if (restored.Outcome != ImportedWorkRestager.Outcome.Ready)
+                throw new ImportedWorkRestageReviewException();
+        }
+
         if (string.IsNullOrWhiteSpace(manifest.MergedAudioPath) || !File.Exists(manifest.MergedAudioPath))
         {
             await ThrowStageBlockedAsync(
@@ -820,8 +846,6 @@ public sealed class SessionProcessor
         }
         var audioPath = manifest.MergedAudioPath!;
 
-        var sessionRoot = Path.GetDirectoryName(manifestPath)
-            ?? throw new InvalidOperationException("Manifest path must include a session directory.");
         var processingRoot = Path.Combine(sessionRoot, "processing");
         Directory.CreateDirectory(processingRoot);
         var stem = BuildOutputStem(manifest);
@@ -1451,6 +1475,22 @@ public sealed class SessionProcessor
         if (current.State == ExternalAudioImportJobState.Processing)
         {
             return current;
+        }
+
+        // The resolver permits Failed only for a receipt-bound, explicitly
+        // recorded retry whose staged bytes were verified again.
+        if (current.State == ExternalAudioImportJobState.Failed && input.ImportJob.State == ExternalAudioImportJobState.Failed &&
+            current.Revision == input.ImportJob.Revision)
+        {
+            foreach (var next in new[] { ExternalAudioImportJobState.Probing, ExternalAudioImportJobState.ReadyToQueue,
+                         ExternalAudioImportJobState.Queued })
+            {
+                var retry = ExternalAudioImportJobTransitions.TryTransition(current, current.Revision, next,
+                    ExternalAudioImportJobReason.None, DateTimeOffset.UtcNow);
+                if (!retry.Applied || retry.Job is null)
+                    throw new ImportedWorkRestageReviewException();
+                current = retry.Job;
+            }
         }
 
         var transitioned = ExternalAudioImportJobTransitions.TryTransition(

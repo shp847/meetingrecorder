@@ -124,7 +124,8 @@ internal static class PublishedSessionWorkCleanupService
         var sessionRoot = Path.GetDirectoryName(manifestPath)
             ?? throw new InvalidOperationException("Manifest path must include a session directory.");
 
-        if (CloudHydrationIntent.Exists(sessionRoot) || File.Exists(Path.Combine(sessionRoot, "keep-audio")) ||
+        if (CloudHydrationIntent.Exists(sessionRoot) || ImportedWorkRetentionReceipt.Exists(sessionRoot) ||
+            File.Exists(Path.Combine(sessionRoot, "keep-audio")) ||
             manifest.State != SessionState.Published || manifest.PartialAudioRecovery is not null ||
             manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true ||
             HasPendingStageWork(manifest))
@@ -316,7 +317,7 @@ internal static class PublishedSessionWorkCleanupService
         return new PublishedSessionWorkCleanupResult(1, deleted);
     }
 
-    private static bool HasPendingStageWork(MeetingSessionManifest manifest)
+    internal static bool HasPendingStageWork(MeetingSessionManifest manifest)
     {
         return new[] { manifest.TranscriptionStatus, manifest.DiarizationStatus, manifest.SummarizationStatus, manifest.PublishStatus }
             .Any(status => status.State is StageExecutionState.Queued or StageExecutionState.Running);

@@ -16,11 +16,49 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
     private long? _lastManifestlessBytes;
     private bool? _manifestlessPressure;
     private bool? _sessionPressure;
+    private string? _lastImportedSession;
+    private long? _lastImportedBytes;
     private const int SessionOrderVersion = 2;
     private const int ManifestlessOrderVersion = 1;
+    private const int ImportedOrderVersion = 1;
     private sealed record Cursor(string? LastSession, string? LastManifestlessStem, bool? ManifestlessPressure = null,
         bool? SessionPressure = null, int SessionOrderVersion = 0, int ManifestlessOrderVersion = 0,
-        long? LastManifestlessBytes = null, bool? LastSessionPartial = null, long? LastSessionBytes = null);
+        long? LastManifestlessBytes = null, bool? LastSessionPartial = null, long? LastSessionBytes = null,
+        int ImportedOrderVersion = 0, string? LastImportedSession = null, long? LastImportedBytes = null);
+
+    internal sealed record ImportedOrder(string Path, long Bytes);
+
+    internal static ImportedOrder[] OrderImportedSessions(IEnumerable<string> sessions)
+    {
+        var found = new List<ImportedOrder>();
+        foreach (var session in sessions)
+        {
+            try
+            {
+                if ((File.GetAttributes(session) & FileAttributes.ReparsePoint) != 0) continue;
+                var processing = Path.Combine(session, "processing");
+                if (!Directory.Exists(processing)) continue;
+                if ((File.GetAttributes(processing) & FileAttributes.ReparsePoint) != 0) continue;
+                var stage = Path.Combine(processing, "imported-source.wav");
+                if (!File.Exists(stage)) continue;
+                var attributes = File.GetAttributes(stage);
+                if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0 ||
+                    !TranscriptFirstRetention.IsFullyLocal(attributes)) continue;
+                var bytes = new FileInfo(stage).Length;
+                if (bytes is > 44 and <= ImportedWorkRetentionReceipt.MaximumAudioBytes) found.Add(new(session, bytes));
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        }
+        return found.OrderByDescending(item => item.Bytes).ThenBy(item => item.Path, StringComparer.OrdinalIgnoreCase).ToArray();
+    }
+
+    internal static int NextImported(ImportedOrder[] sessions, string? previous, long? previousBytes)
+    {
+        if (previous is null || previousBytes is null or < 0 || sessions.Length == 0) return 0;
+        var index = Array.FindIndex(sessions, item => item.Bytes < previousBytes || item.Bytes == previousBytes &&
+            string.Compare(item.Path, previous, StringComparison.OrdinalIgnoreCase) > 0);
+        return index < 0 ? 0 : index;
+    }
 
     private static long PlaybackSize(MeetingOutputRecord record)
     {
@@ -102,6 +140,9 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
             _lastManifestlessBytes = _lastManifestlessStem is null ? null : cursor!.LastManifestlessBytes;
             _manifestlessPressure = cursor?.ManifestlessPressure;
             _sessionPressure = cursor?.SessionPressure;
+            _lastImportedSession = cursor is { ImportedOrderVersion: ImportedOrderVersion, LastImportedSession: { } imported,
+                LastImportedBytes: >= 0 } ? Path.Combine(root, imported) : null;
+            _lastImportedBytes = _lastImportedSession is null ? null : cursor!.LastImportedBytes;
         }
         var sessions = Directory.EnumerateDirectories(root).ToArray();
         IReadOnlyList<MeetingOutputRecord> catalog = [];
@@ -153,6 +194,36 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         var count = Math.Min(maximumSessions == 16 ? lowSpace ? 128 : 64 : maximumSessions, orderedSessions.Length);
         var pruned = 0; long bytes = 0; var unpin = manifestlessUnpin; var expired = manifestlessExpired;
         var restored = 0;
+        if (retentionConfig is not null && mayContinue())
+        {
+            var imports = OrderImportedSessions(sessions);
+            if (imports.Length == 0) { _lastImportedSession = null; _lastImportedBytes = null; }
+            else
+            {
+                var next = NextImported(imports, _lastImportedSession, _lastImportedBytes);
+                var importBudget = Stopwatch.StartNew();
+                for (var i = 0; i < Math.Min(2, imports.Length); i++)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!mayContinue() || i > 0 && importBudget.Elapsed >= TimeSpan.FromSeconds(10)) break;
+                    var candidate = imports[(next + i) % imports.Length];
+                    try
+                    {
+                        checks++;
+                        var reclaimed = await ImportedWorkRetentionCleanup.TryReclaimAsync(store,
+                            Path.Combine(candidate.Path, "manifest.json"), retentionConfig, catalog, mayContinue, cancellationToken,
+                            availableFreeBytes: availableFreeBytes);
+                        if (reclaimed > 0) { pruned++; bytes += reclaimed; }
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or
+                        ArgumentException or FormatException or System.Text.Json.JsonException) { errors++; }
+                    _lastImportedSession = candidate.Path;
+                    _lastImportedBytes = candidate.Bytes;
+                    SaveCursor(root);
+                }
+            }
+        }
         var sessionBudget = Stopwatch.StartNew();
         for (var i = 0; i < count; i++)
         {
@@ -168,6 +239,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     if (retentionConfig is not null)
                     {
                         checks++;
+                        await ImportedWorkRestager.RestorePendingUnpinAsync(store, manifestPath, retentionConfig,
+                            mayContinue, cancellationToken);
                         var recovery = await PublishedPartialRecoveryMaintenance.RunAsync(store, manifestPath,
                             retentionConfig, mayContinue, cancellationToken);
                         pruned += recovery.SessionsPruned;
@@ -212,7 +285,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
             var path = CursorPath(root);
             if (!CloudFileStorageOptimizer.IsLocalContentReadable(path) || new FileInfo(path).Length > 4096) return null;
             var cursor = JsonSerializer.Deserialize<Cursor>(File.ReadAllText(path));
-            return cursor is not null && IsSimpleName(cursor.LastSession) && IsSimpleName(cursor.LastManifestlessStem) ? cursor : null;
+            return cursor is not null && IsSimpleName(cursor.LastSession) && IsSimpleName(cursor.LastManifestlessStem) &&
+                IsSimpleName(cursor.LastImportedSession) ? cursor : null;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ArgumentException or JsonException)
         { return null; }
@@ -229,7 +303,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                 if (!TranscriptFirstRetention.IsOwnedPath(path) || !TranscriptFirstRetention.IsOwnedPath(temporary)) return;
                 File.WriteAllText(temporary, JsonSerializer.Serialize(new Cursor(
                     _lastSession is null ? null : Path.GetFileName(_lastSession), _lastManifestlessStem, _manifestlessPressure, _sessionPressure,
-                    SessionOrderVersion, ManifestlessOrderVersion, _lastManifestlessBytes, _lastSessionPartial, _lastSessionBytes)));
+                    SessionOrderVersion, ManifestlessOrderVersion, _lastManifestlessBytes, _lastSessionPartial, _lastSessionBytes,
+                    ImportedOrderVersion, _lastImportedSession is null ? null : Path.GetFileName(_lastImportedSession), _lastImportedBytes)));
                 File.Move(temporary, path, true);
                 return;
             }

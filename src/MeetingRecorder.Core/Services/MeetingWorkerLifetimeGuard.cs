@@ -104,7 +104,7 @@ internal static class MeetingWorkerLifetimeGuard
         var full = Path.GetFullPath(path);
         if (full.StartsWith(@"\\.\", StringComparison.OrdinalIgnoreCase) || !TranscriptFirstRetention.IsOwnedPath(full))
             throw new ArgumentException("Unsafe meeting path.");
-        using var handle = CreateFile(full, 0x80, (uint)(FileShare.ReadWrite | FileShare.Delete), IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
+        using var handle = CreateFile(ImportedOwnedRestage.ToExtendedPath(full), 0x80, (uint)(FileShare.ReadWrite | FileShare.Delete), IntPtr.Zero, 3, 0x00200000, IntPtr.Zero);
         if (handle.IsInvalid || !GetFileInformationByHandleEx(handle, 9, out var info, 8) ||
             !GetFileInformationByHandle(handle, out var identity) || identity.NumberOfLinks != 1 ||
             (info.Attributes & ((uint)FileAttributes.ReparsePoint | (uint)FileAttributes.Directory)) != 0 ||
@@ -123,7 +123,7 @@ internal static class MeetingWorkerLifetimeGuard
     private static SafeFileHandle OpenProtected(string path, bool directory)
     {
         const uint openReparsePoint = 0x00200000, backupSemantics = 0x02000000;
-        var handle = CreateFile(path, directory ? 0x80u : 0xC0000080u,
+        var handle = CreateFile(ImportedOwnedRestage.ToExtendedPath(path), directory ? 0x80u : 0xC0000080u,
             directory ? (uint)FileShare.ReadWrite : (uint)FileShare.None, IntPtr.Zero,
             directory ? 3u : 4u, openReparsePoint | (directory ? backupSemantics : 0), IntPtr.Zero);
         if (handle.IsInvalid)

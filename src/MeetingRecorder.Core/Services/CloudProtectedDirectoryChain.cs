@@ -51,7 +51,7 @@ internal sealed class CloudProtectedDirectoryChain : IDisposable
             // Attribute-only opens do not participate in Windows sharing
             // checks, so they do not prevent a rename of this directory.
             const uint listDirectory = 0x1, readAttributes = 0x80, openExisting = 3, openReparsePoint = 0x00200000, backupSemantics = 0x02000000;
-            var handle = CreateFile(path, listDirectory | readAttributes, (uint)FileShare.ReadWrite, IntPtr.Zero, openExisting,
+            var handle = CreateFile(ImportedOwnedRestage.ToExtendedPath(path), listDirectory | readAttributes, (uint)FileShare.ReadWrite, IntPtr.Zero, openExisting,
                 openReparsePoint | backupSemantics, IntPtr.Zero);
             if (handle.IsInvalid)
             {

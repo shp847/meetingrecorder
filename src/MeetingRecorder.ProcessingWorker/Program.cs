@@ -119,6 +119,18 @@ internal static class Program
                     stage)));
             return 0;
         }
+        catch (ImportedWorkRestageDeferredException exception)
+        {
+            logger.Log("Imported audio recovery deferred until conditions improve.");
+            Console.Error.WriteLine(exception.Message);
+            return ImportedWorkRestageDeferredException.WorkerExitCode;
+        }
+        catch (ImportedWorkRestageReviewException exception)
+        {
+            logger.Log("Imported audio recovery needs review; existing files were preserved.");
+            Console.Error.WriteLine(exception.Message);
+            return ImportedWorkRestageReviewException.WorkerExitCode;
+        }
         catch (Exception exception)
         {
             logger.Log($"Processing failed: {exception}");

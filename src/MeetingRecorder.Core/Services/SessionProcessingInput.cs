@@ -1,4 +1,5 @@
 using MeetingRecorder.Core.Domain;
+using MeetingRecorder.Core.Configuration;
 
 namespace MeetingRecorder.Core.Services;
 
@@ -35,7 +36,9 @@ public sealed class SessionProcessingInputResolver
         string processingRoot,
         string stem,
         WaveChunkMerger waveChunkMerger,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        SessionManifestStore? manifestStore = null,
+        AppConfig? config = null)
     {
         ArgumentNullException.ThrowIfNull(manifest);
         ArgumentNullException.ThrowIfNull(waveChunkMerger);
@@ -43,7 +46,7 @@ public sealed class SessionProcessingInputResolver
 
         if (manifest.ImportedSourceAudio is not null)
         {
-            return await ResolveImportedAsync(manifest, manifestPath, cancellationToken);
+            return await ResolveImportedAsync(manifest, manifestPath, manifestStore, config, cancellationToken);
         }
 
         manifest = new CloudRecoveryCopyCache().ResolveInputs(manifest);
@@ -97,6 +100,8 @@ public sealed class SessionProcessingInputResolver
     private static async Task<SessionProcessingInput> ResolveImportedAsync(
         MeetingSessionManifest manifest,
         string manifestPath,
+        SessionManifestStore? manifestStore,
+        AppConfig? config,
         CancellationToken cancellationToken)
     {
         var sessionRoot = Path.GetDirectoryName(manifestPath)
@@ -125,12 +130,15 @@ public sealed class SessionProcessingInputResolver
 
         var job = loaded.Job;
         var isLegacyUnreceipted = job?.ProbeReceipt is null && job?.ReadinessSnapshot is null;
+        var retainedRetry = job is { State: ExternalAudioImportJobState.Failed } &&
+            manifest.ImportedWorkResume is { IsValid: true } savedRequest && savedRequest.ImportJobId == job.JobId &&
+            ImportedWorkRetentionReceipt.Exists(sessionRoot);
         if (job is null ||
             !loaded.Schema.CanRead ||
             job.IsReadOnly ||
             !string.Equals(job.SessionId, manifest.SessionId, StringComparison.Ordinal) ||
             (job.QueueIntent != ExternalAudioImportQueueIntent.UserRequested && !isLegacyUnreceipted) ||
-            job.State is not (ExternalAudioImportJobState.Queued or ExternalAudioImportJobState.Processing) ||
+            (job.State is not (ExternalAudioImportJobState.Queued or ExternalAudioImportJobState.Processing) && !retainedRetry) ||
             job.ReadinessSnapshot is { CanQueue: false })
         {
             throw new InvalidOperationException(
@@ -167,7 +175,29 @@ public sealed class SessionProcessingInputResolver
         }
 
         var processingPrefix = normalizedRoot + Path.DirectorySeparatorChar + "processing" + Path.DirectorySeparatorChar;
-        if (!stagedPath.StartsWith(processingPrefix, StringComparison.OrdinalIgnoreCase) || !File.Exists(stagedPath))
+        if (!stagedPath.StartsWith(processingPrefix, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("This imported recording needs recovery before it can be processed. Its staged work identity is invalid.");
+        if (ImportedWorkRetentionReceipt.Exists(sessionRoot))
+        {
+            if (manifestStore is null || config is null)
+                throw new ImportedWorkRestageDeferredException();
+            var restored = await ImportedWorkRestager.TryRestoreAsync(manifestStore, manifest, job,
+                manifestPath, stagedPath, config, cancellationToken);
+            if (restored.Outcome == ImportedWorkRestager.Outcome.Deferred)
+                throw new ImportedWorkRestageDeferredException();
+            if (restored.Outcome != ImportedWorkRestager.Outcome.Ready)
+                throw new ImportedWorkRestageReviewException();
+            if (retainedRetry)
+            {
+                var opened = await ImportedWorkRetentionJournal.OpenAsync(sessionRoot, cancellationToken);
+                if (opened.State == ImportedWorkRetentionJournal.OpenState.Unavailable) throw new ImportedWorkRestageDeferredException();
+                if (opened.State != ImportedWorkRetentionJournal.OpenState.Ready) throw new ImportedWorkRestageReviewException();
+                await using var journal = opened.Lease!;
+                if (manifest.ImportedWorkResume is not { } request || journal.Receipt.Intent != request.RetentionIntent ||
+                    journal.Receipt.JobId != request.ImportJobId) throw new ImportedWorkRestageReviewException();
+            }
+        }
+        if (!File.Exists(stagedPath))
         {
             throw new InvalidOperationException(
                 "This imported recording needs recovery before it can be processed. Its verified staged copy is unavailable.");

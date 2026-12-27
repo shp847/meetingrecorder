@@ -7,6 +7,36 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class StoragePressureCleanupCycleTests
 {
     [Fact]
+    public async Task ImportedCandidatesRotateLargestFirstAcrossRestartAndRemoval()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        using var app = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
+        try
+        {
+            var work = Path.Combine(root, "work"); var audio = Path.Combine(root, "audio"); var transcripts = Path.Combine(root, "transcripts");
+            Directory.CreateDirectory(audio); Directory.CreateDirectory(transcripts);
+            for (var i = 0; i < 4; i++)
+            {
+                var processing = Path.Combine(work, $"session-{i}", "processing");
+                Directory.CreateDirectory(processing);
+                await File.WriteAllBytesAsync(Path.Combine(processing, "imported-source.wav"), new byte[100 - i * 10]);
+            }
+            var config = new AppConfig { WorkDir = work, AudioOutputDir = audio, TranscriptOutputDir = transcripts };
+            var store = new SessionManifestStore(new ArtifactPathBuilder());
+            await new PublishedSessionCleanupCycle(store).RunAsync(work, audio, () => true, default,
+                retentionConfig: config, availableFreeBytes: _ => 30L * 1024 * 1024 * 1024);
+            var cursorPath = Path.Combine(work, ".published-cleanup-cursor.json");
+            using (var cursor = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(cursorPath)))
+                Assert.Equal("session-1", cursor.RootElement.GetProperty("LastImportedSession").GetString());
+            File.Delete(Path.Combine(work, "session-1", "processing", "imported-source.wav"));
+            await new PublishedSessionCleanupCycle(store).RunAsync(work, audio, () => true, default,
+                retentionConfig: config, availableFreeBytes: _ => 30L * 1024 * 1024 * 1024);
+            using var next = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(cursorPath));
+            Assert.Equal("session-3", next.RootElement.GetProperty("LastImportedSession").GetString());
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+    [Fact]
     public async Task OldCursorRestartsOnceForTheNewSessionOrder()
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));

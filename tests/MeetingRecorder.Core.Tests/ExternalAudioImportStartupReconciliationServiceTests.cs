@@ -7,6 +7,23 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class ExternalAudioImportStartupReconciliationServiceTests
 {
     [Fact]
+    public async Task PendingRetainedImportIsRescheduledForWorkerValidationAfterRestart()
+    {
+        var context = await CreateImportedContextAsync(SessionState.Queued, ExternalAudioImportJobState.Queued);
+        try
+        {
+            File.Delete(context.StagedAudioPath);
+            var marker = Path.Combine(Path.GetDirectoryName(context.StagedAudioPath)!, ImportedWorkRetentionReceipt.FileName);
+            await File.WriteAllTextAsync(marker, "{}");
+            var result = await context.Service.ReconcileAsync(context.WorkDir, context.AudioDir, context.TranscriptDir);
+            Assert.Equal([context.ManifestPath], result.PendingManifestPaths);
+            Assert.False(File.Exists(context.StagedAudioPath));
+            Assert.True(File.Exists(marker));
+        }
+        finally { DeleteDirectory(context.Root); }
+    }
+
+    [Fact]
     public async Task ReconcileAsync_Admits_Only_A_Queued_Import_With_A_Current_Staged_Receipt()
     {
         var context = await CreateImportedContextAsync(SessionState.Queued, ExternalAudioImportJobState.Queued);

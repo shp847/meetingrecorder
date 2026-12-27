@@ -9,6 +9,91 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class SessionProcessingInputResolverTests
 {
     [Fact]
+    public async Task FailedReceiptBoundImportRetriesAndPublishesWithoutOriginalSource()
+    {
+        var context = await CreateImportedContextAsync();
+        using var appRoot = AppDataPaths.PushTestAppRoot(Path.Combine(context.Root, "app"));
+        try
+        {
+            var jobStore = new ExternalAudioImportJobStore(context.ImportJobPath);
+            var job = (await jobStore.LoadAsync()).Job!;
+            var processing = ExternalAudioImportJobTransitions.TryTransition(job, job.Revision,
+                ExternalAudioImportJobState.Processing, ExternalAudioImportJobReason.None, DateTimeOffset.UtcNow).Job!;
+            var failed = ExternalAudioImportJobTransitions.TryTransition(processing, processing.Revision,
+                ExternalAudioImportJobState.Failed, ExternalAudioImportJobReason.None, DateTimeOffset.UtcNow).Job!;
+            await jobStore.SaveAsync(failed);
+            var stageBytes = await File.ReadAllBytesAsync(context.StagedAudioPath);
+            var receipt = new ImportedWorkRetentionReceipt(1, Guid.NewGuid(), job.JobId, context.SessionId, "source-id",
+                Path.Combine(context.WorkDir, "source", "manifest.json"), context.OriginalSourcePath, context.StagedAudioPath,
+                "12345678:0123456789ABCDEF", Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stageBytes)),
+                stageBytes.Length, File.GetLastWriteTimeUtc(context.StagedAudioPath).Ticks);
+            await using (var held = await ImportedWorkRetentionJournal.TryCreateAsync(context.SessionRoot, receipt, () => { }, default))
+                Assert.NotNull(held);
+            var manifest = await context.ManifestStore.LoadAsync(context.ManifestPath);
+            await context.ManifestStore.SaveAsync(manifest with { State = SessionState.Failed,
+                ImportedWorkResume = new ImportedWorkResumeRequest(1, Guid.NewGuid(), job.JobId,
+                    ImportedWorkResumeStage.FullPass, null, null, null) }, context.ManifestPath);
+            var recoveryConfig = new AppConfig { WorkDir = context.WorkDir, AudioOutputDir = context.Root,
+                TranscriptOutputDir = context.TranscriptDir, TranscriptionModelPath = Path.Combine(context.Root, "models", "dummy.bin") };
+            var wrongRequest = await context.ManifestStore.LoadAsync(context.ManifestPath);
+            await Assert.ThrowsAsync<ImportedWorkRestageReviewException>(() => new SessionProcessingInputResolver().ResolveAsync(
+                wrongRequest, context.ManifestPath, Path.Combine(context.SessionRoot, "processing"), "ignored", new WaveChunkMerger(),
+                default, context.ManifestStore, recoveryConfig));
+            await context.ManifestStore.SaveAsync(wrongRequest with { ImportedWorkResume = wrongRequest.ImportedWorkResume! with
+                { RetentionIntent = receipt.Intent } }, context.ManifestPath);
+            var transcription = new TrackingTranscriptionProvider();
+            var processor = new SessionProcessor(context.ManifestStore, context.PathBuilder, new WaveChunkMerger(),
+                transcription, new SkippingDiarizationProvider(), new TranscriptRenderer(), new FilePublishService());
+            var published = await processor.ProcessAsync(context.ManifestPath, recoveryConfig);
+            var completed = (await jobStore.LoadAsync()).Job!;
+            Assert.Equal(ExternalAudioImportJobState.Published, completed.State);
+            Assert.True(completed.RetryCount > failed.RetryCount);
+            Assert.Equal(context.StagedAudioPath, transcription.LastAudioPath);
+            Assert.True(File.Exists(published.ReadyMarkerPath));
+            Assert.False(File.Exists(context.OriginalSourcePath));
+        }
+        finally { DeleteDirectory(context.Root); }
+    }
+
+    [Fact]
+    public async Task RetentionReceiptWithoutRecoveryContextDoesNotTrustEvenAnExistingStage()
+    {
+        var context = await CreateImportedContextAsync();
+        try
+        {
+            var marker = Path.Combine(context.SessionRoot, "processing", ImportedWorkRetentionReceipt.FileName);
+            await File.WriteAllTextAsync(marker, "{}");
+            var manifest = await context.ManifestStore.LoadAsync(context.ManifestPath);
+            await Assert.ThrowsAsync<ImportedWorkRestageDeferredException>(() =>
+                new SessionProcessingInputResolver().ResolveAsync(manifest, context.ManifestPath,
+                    Path.Combine(context.SessionRoot, "processing"), "ignored", new WaveChunkMerger()));
+            Assert.True(File.Exists(context.StagedAudioPath));
+            Assert.True(File.Exists(marker));
+        }
+        finally { DeleteDirectory(context.Root); }
+    }
+
+    [Fact]
+    public async Task InvalidRetentionReceiptPreservesExistingStageForReview()
+    {
+        var context = await CreateImportedContextAsync();
+        try
+        {
+            var marker = Path.Combine(context.SessionRoot, "processing", ImportedWorkRetentionReceipt.FileName);
+            await File.WriteAllTextAsync(marker, "{");
+            var manifest = await context.ManifestStore.LoadAsync(context.ManifestPath);
+            var error = await Assert.ThrowsAsync<ImportedWorkRestageReviewException>(() =>
+                new SessionProcessingInputResolver().ResolveAsync(manifest, context.ManifestPath,
+                    Path.Combine(context.SessionRoot, "processing"), "ignored", new WaveChunkMerger(),
+                    default, context.ManifestStore, new AppConfig { WorkDir = context.WorkDir, AudioOutputDir = context.AudioDir }));
+            Assert.Contains("review", error.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.True(File.Exists(context.StagedAudioPath));
+            Assert.True(File.Exists(marker));
+        }
+        finally { DeleteDirectory(context.Root); }
+    }
+
+    [Fact]
     public async Task ProtectedRecoveryUsesReadableSessionMergeWhenChunksAreMissing()
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorder.Tests", Guid.NewGuid().ToString("N"));

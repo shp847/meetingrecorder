@@ -46,7 +46,7 @@ internal sealed class CloudOfflineSourceLease : ICloudEvidenceGuard
             parents = CloudProtectedDirectoryChain.Open(parent, parent);
             const uint readData = 0x1, readAttributes = 0x80, openExisting = 3;
             const uint noRecall = 0x00100000, openReparse = 0x00200000;
-            handle = CreateFile(full, readData | readAttributes, (uint)FileShare.Read, IntPtr.Zero,
+            handle = CreateFile(ImportedOwnedRestage.ToExtendedPath(full), readData | readAttributes, (uint)FileShare.Read, IntPtr.Zero,
                 openExisting, noRecall | openReparse, IntPtr.Zero);
             if (handle.IsInvalid) throw new IOException("Cloud source metadata is unavailable.", new Win32Exception(Marshal.GetLastWin32Error()));
             if (!ReadState(handle, out var initial, out var attributes) || initial.FileIndexHigh == 0 && initial.FileIndexLow == 0)

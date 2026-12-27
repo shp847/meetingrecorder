@@ -33,7 +33,7 @@ internal static class OneDriveAudioRetention
                 const uint writeAttributes = 0x100;
                 const uint deleteAccess = 0x10000;
                 // Opening the reparse point for metadata avoids downloading the audio.
-                var handle = CreateFile(path, readAttributes | (delete ? deleteAccess : writeAttributes),
+                var handle = CreateFile(ImportedOwnedRestage.ToExtendedPath(path), readAttributes | (delete ? deleteAccess : writeAttributes),
                     (uint)FileShare.Read, IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
                 handles.Add(handle);
                 if (handle.IsInvalid) { report?.Invoke($"open-error-{Marshal.GetLastWin32Error()}"); return 0; }
@@ -43,7 +43,7 @@ internal static class OneDriveAudioRetention
                     {
                         report($"not-synced-sample-bytes-{((long)sample.FileSizeHigh << 32) | sample.FileSizeLow}");
                         report($"not-synced-sample-id-{sample.VolumeSerialNumber:X8}-{sample.FileIndexHigh:X8}{sample.FileIndexLow:X8}");
-                        using var readHandle = CreateFile(path, readAttributes, (uint)(FileShare.ReadWrite | FileShare.Delete),
+                        using var readHandle = CreateFile(ImportedOwnedRestage.ToExtendedPath(path), readAttributes, (uint)(FileShare.ReadWrite | FileShare.Delete),
                             IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
                         if (!readHandle.IsInvalid)
                         {
@@ -113,7 +113,7 @@ internal static class OneDriveAudioRetention
         {
             using var visibility = CloudPlaceholderVisibility.Enter();
             if (!visibility.Available) return false;
-            using var handle = CreateFile(path, 0x80, (uint)(FileShare.ReadWrite | FileShare.Delete), IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
+            using var handle = CreateFile(ImportedOwnedRestage.ToExtendedPath(path), 0x80, (uint)(FileShare.ReadWrite | FileShare.Delete), IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
             return !handle.IsInvalid && IsSynced(handle, out _);
         }
         catch (Exception exception) when (exception is EntryPointNotFoundException or DllNotFoundException) { return false; }
@@ -126,7 +126,7 @@ internal static class OneDriveAudioRetention
         {
             using var visibility = CloudPlaceholderVisibility.Enter();
             if (!visibility.Available) return false;
-            using var handle = CreateFile(path, 0x80, (uint)(FileShare.ReadWrite | FileShare.Delete), IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
+            using var handle = CreateFile(ImportedOwnedRestage.ToExtendedPath(path), 0x80, (uint)(FileShare.ReadWrite | FileShare.Delete), IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
             if (handle.IsInvalid || !GetFileInformationByHandleEx(handle, 9, out var info, 8)) return false;
             var state = CfGetPlaceholderStateFromAttributeTag(info.Attributes, info.ReparseTag);
             const uint partial = 0x10;
@@ -142,7 +142,7 @@ internal static class OneDriveAudioRetention
         if (!OperatingSystem.IsWindows()) return false;
         using var visibility = CloudPlaceholderVisibility.Enter();
         if (!visibility.Available) return false;
-        using var handle = CreateFile(path, 0x80, (uint)(FileShare.ReadWrite | FileShare.Delete), IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
+        using var handle = CreateFile(ImportedOwnedRestage.ToExtendedPath(path), 0x80, (uint)(FileShare.ReadWrite | FileShare.Delete), IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
         return TryGetFileIdentity(handle, out identity, requireSingleLink: false);
     }
 
@@ -156,7 +156,7 @@ internal static class OneDriveAudioRetention
     }
 
     internal static SafeFileHandle OpenLocalAudioForVerifiedRemoval(string path) =>
-        CreateFile(path, 0x80000000 | 0x10000, (uint)FileShare.Read, IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
+        CreateFile(ImportedOwnedRestage.ToExtendedPath(path), 0x80000000 | 0x10000, (uint)FileShare.Read, IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
 
     internal static bool RemoveVerifiedLocalAudio(SafeFileHandle handle)
     {

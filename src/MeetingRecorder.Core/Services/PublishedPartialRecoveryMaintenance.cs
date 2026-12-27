@@ -304,7 +304,7 @@ internal static class PublishedPartialRecoveryMaintenance
         { return true; }
     }
 
-    private static bool HasPendingMutation(string path)
+    internal static bool HasPendingMutation(string path)
     {
         // Newer app versions use tagged per-manifest journals. Defer only the
         // affected meeting; legacy rename receipts are inspected conservatively.

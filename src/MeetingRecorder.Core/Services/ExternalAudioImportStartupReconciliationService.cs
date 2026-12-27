@@ -63,7 +63,7 @@ public sealed class ExternalAudioImportStartupReconciliationService
                 transcriptOutputDir,
                 cancellationToken);
             counts[decision.Disposition] = counts.GetValueOrDefault(decision.Disposition) + 1;
-            if (decision.MayEnqueue && IsPendingState(manifest.State))
+            if (decision.MayEnqueue && (IsPendingState(manifest.State) || manifest.ImportedWorkResume is { IsValid: true }))
             {
                 pending.Add((manifestPath, manifest));
             }
@@ -142,12 +142,45 @@ public sealed class ExternalAudioImportStartupReconciliationService
                 HasCurrentPublishedArtifacts: false));
         }
 
+        // A retention receipt is only a reason to schedule validation, never
+        // proof of an available input. The worker must validate the receipt,
+        // source and staged bytes before processing; temporary receipt locks
+        // therefore do not permanently discard an explicit pending request.
+        var job = loaded.Job;
+        var resume = manifest.ImportedWorkResume;
+        var hasRecordedRequest = job is not null && resume is { IsValid: true } && resume.ImportJobId == job.JobId;
+        if ((IsPendingState(manifest.State) || hasRecordedRequest) && job is not null && loaded.Schema.CanRead && loaded.Schema.CanWrite &&
+            !job.IsReadOnly && string.Equals(job.SessionId, manifest.SessionId, StringComparison.Ordinal) &&
+            (job.State is ExternalAudioImportJobState.Queued or ExternalAudioImportJobState.Processing ||
+             job.State is (ExternalAudioImportJobState.Published or ExternalAudioImportJobState.Failed) && hasRecordedRequest) &&
+            (job.QueueIntent == ExternalAudioImportQueueIntent.UserRequested ||
+             job.ProbeReceipt is null && job.ReadinessSnapshot is null || hasRecordedRequest) &&
+            IsOwnedRetainedStage(sessionRoot, job.StagedWorkIdentity) &&
+            ImportedWorkRetentionReceipt.Exists(sessionRoot))
+            return new ExternalAudioImportRecoveryDecision(
+                job.State is ExternalAudioImportJobState.Queued or ExternalAudioImportJobState.Published or ExternalAudioImportJobState.Failed
+                    ? ExternalAudioImportRecoveryDisposition.ResumeQueued
+                    : ExternalAudioImportRecoveryDisposition.ResumeProcessing,
+                "Imported audio recovery will verify its retained source before processing.");
+
         return ExternalAudioImportRecoveryClassifier.Classify(new ExternalAudioImportRecoverySnapshot(
             loaded.Job,
             loaded.Schema,
             manifest.State,
             HasVerifiedStagedInput: TryGetAdmissibleStagedInput(sessionRoot, loaded.Job),
             HasCurrentPublishedArtifacts: HasCurrentPublishedArtifacts(manifest, audioOutputDir, transcriptOutputDir)));
+    }
+
+    private static bool IsOwnedRetainedStage(string sessionRoot, string? identity)
+    {
+        if (string.IsNullOrWhiteSpace(identity) || Path.IsPathFullyQualified(identity)) return false;
+        try
+        {
+            return string.Equals(Path.GetFullPath(Path.Combine(sessionRoot, identity)),
+                Path.GetFullPath(Path.Combine(sessionRoot, "processing", "imported-source.wav")),
+                StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception error) when (error is ArgumentException or IOException or NotSupportedException) { return false; }
     }
 
     private static bool TryGetAdmissibleStagedInput(string sessionRoot, ExternalAudioImportJob? job)

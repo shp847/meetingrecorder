@@ -14,12 +14,250 @@ public sealed class ProcessingQueueServiceCollection
 }
 
 [Collection("ProcessingQueueService")]
-public sealed class ProcessingQueueServiceTests
+public sealed class ProcessingQueueServiceTests : IDisposable
 {
+    private readonly string _fixtureRoot = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+    private readonly IDisposable _appScope;
+
+    public ProcessingQueueServiceTests() => _appScope = AppDataPaths.PushTestAppRoot(Path.Combine(_fixtureRoot, "app"));
+
+    public void Dispose()
+    {
+        _appScope.Dispose();
+    }
     // Worker-launch assertions share real endpoint-protected storage with the full suite.
     // Fifteen seconds preserves the same liveness contract without treating normal host
     // scheduling contention as a product failure.
     private static readonly TimeSpan AsyncTestTimeout = TimeSpan.FromSeconds(15);
+
+    [Theory]
+    [InlineData(ImportedWorkRestageDeferredException.WorkerExitCode)]
+    [InlineData(ImportedWorkRestageReviewException.WorkerExitCode)]
+    [InlineData(2)]
+    public async Task DeferredRetainedImportRetriesSameDurableStagedWork(int initialExitCode)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var appRoot = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
+        var configStore = new AppConfigStore(Path.Combine(root, "config", "appsettings.json"), Path.Combine(root, "documents"));
+        var config = new LiveAppConfig(configStore, await configStore.LoadOrCreateAsync());
+        var store = new SessionManifestStore(new ArtifactPathBuilder());
+        var first = new FakeWorkerProcess { ExitCode = initialExitCode };
+        var second = new FakeWorkerProcess();
+        var third = new FakeWorkerProcess();
+        var factory = new SequencedWorkerProcessFactory(first, second, third);
+        var service = new ProcessingQueueService(config, store, new FileLogWriter(Path.Combine(root, "logs", "app.log")),
+            workerLaunchResolver: () => new WorkerLaunch("fake-worker.exe", string.Empty), workerProcessFactory: factory,
+            importedRecoveryRetryDelay: TimeSpan.FromMilliseconds(400), importedReviewRetryDelay: TimeSpan.FromMilliseconds(400));
+        try
+        {
+            var (path, receipt) = await CreateQueuedRetainedImportAsync(store, config.Current);
+            await service.EnqueueAsync(path);
+            (await factory.WaitForStartAsync(0).WaitAsync(AsyncTestTimeout)).CompleteExit();
+            await factory.WaitForStartAsync(1).WaitAsync(AsyncTestTimeout);
+            var waiting = await store.LoadAsync(path);
+            Assert.NotNull(waiting.ImportedWorkResume);
+            Assert.Equal(initialExitCode != ImportedWorkRestageDeferredException.WorkerExitCode,
+                waiting.ImportedWorkReviewSinceUtc is not null);
+            Assert.Equal(receipt.Intent, waiting.ImportedWorkResume!.RetentionIntent);
+            Assert.Contains(waiting.ImportedWorkResume.StagedWorkId!.Value.ToString("D"), factory.StartInfos[0].Arguments);
+            Assert.Contains(waiting.ImportedWorkResume.StagedWorkId.Value.ToString("D"), factory.StartInfos[1].Arguments);
+            Assert.NotEqual(SessionState.Failed, waiting.State);
+            second.CompleteExit();
+            using var timeout = new CancellationTokenSource(AsyncTestTimeout);
+            while ((await store.LoadAsync(path, timeout.Token)).ImportedWorkResume is not null)
+                await Task.Delay(25, timeout.Token);
+            Assert.Null((await store.LoadAsync(path)).ImportedWorkReviewSinceUtc);
+            // Simulate a crash after the staged success receipt but before the
+            // manifest request was cleared. Reconciliation must not rerun it.
+            await SetPublishedStageStateAsync(store, path, StageExecutionState.Skipped, StageExecutionState.Skipped);
+            await store.SaveAsync((await store.LoadAsync(path)) with { ImportedWorkResume = waiting.ImportedWorkResume }, path);
+            await service.EnqueueAsync(path);
+            Assert.Null((await store.LoadAsync(path)).ImportedWorkResume);
+            Assert.Equal(2, factory.StartCount);
+            var newer = await store.LoadAsync(path);
+            await store.SaveAsync(newer with { State = SessionState.Queued,
+                ImportedWorkResume = waiting.ImportedWorkResume,
+                TranscriptionStatus = new ProcessingStageStatus("transcription", StageExecutionState.Queued, DateTimeOffset.UtcNow, null),
+                PublishStatus = new ProcessingStageStatus("publish", StageExecutionState.Queued, DateTimeOffset.UtcNow, null) }, path);
+            await service.EnqueueAsync(path);
+            await factory.WaitForStartAsync(2).WaitAsync(AsyncTestTimeout);
+            var newRequest = (await store.LoadAsync(path)).ImportedWorkResume;
+            Assert.NotNull(newRequest);
+            Assert.NotEqual(waiting.ImportedWorkResume!.StagedWorkId, newRequest!.StagedWorkId);
+            third.CompleteExit();
+        }
+        finally { await service.StopAsync(); }
+    }
+
+    [Fact]
+    public async Task DeferredRetainedImportResumesRecordedWorkAfterRestart()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var appRoot = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
+        var configStore = new AppConfigStore(Path.Combine(root, "config", "appsettings.json"), Path.Combine(root, "documents"));
+        var config = new LiveAppConfig(configStore, await configStore.LoadOrCreateAsync());
+        var store = new SessionManifestStore(new ArtifactPathBuilder());
+        var firstFactory = new FakeWorkerProcessFactory();
+        var firstService = new ProcessingQueueService(config, store, new FileLogWriter(Path.Combine(root, "logs", "app.log")),
+            workerLaunchResolver: () => new WorkerLaunch("fake-worker.exe", string.Empty), workerProcessFactory: firstFactory,
+            importedRecoveryRetryDelay: TimeSpan.FromSeconds(2));
+        var (path, receipt) = await CreateQueuedRetainedImportAsync(store, config.Current);
+        await firstService.EnqueueAsync(path);
+        var first = await firstFactory.WaitForStartAsync().WaitAsync(AsyncTestTimeout);
+        first.ExitCode = ImportedWorkRestageDeferredException.WorkerExitCode;
+        first.CompleteExit();
+        using var timeout = new CancellationTokenSource(AsyncTestTimeout);
+        MeetingSessionManifest waiting;
+        do
+        {
+            await Task.Delay(25, timeout.Token);
+            waiting = await store.LoadAsync(path, timeout.Token);
+        } while (waiting.ImportedWorkResume?.RetryAfterUtc is null);
+        var request = waiting.ImportedWorkResume!;
+        await firstService.StopAsync();
+
+        var secondFactory = new FakeWorkerProcessFactory();
+        var secondService = new ProcessingQueueService(config, store, new FileLogWriter(Path.Combine(root, "logs", "app.log")),
+            workerLaunchResolver: () => new WorkerLaunch("fake-worker.exe", string.Empty), workerProcessFactory: secondFactory,
+            importedRecoveryRetryDelay: TimeSpan.FromMilliseconds(400));
+        try
+        {
+            await secondService.ResumePendingSessionsAsync(cancellationToken: timeout.Token);
+            var second = await secondFactory.WaitForStartAsync().WaitAsync(AsyncTestTimeout);
+            Assert.Equal(receipt.Intent, (await store.LoadAsync(path)).ImportedWorkResume?.RetentionIntent);
+            Assert.Contains(request.StagedWorkId!.Value.ToString("D"), Assert.Single(secondFactory.StartInfos).Arguments);
+            second.CompleteExit();
+            while ((await store.LoadAsync(path, timeout.Token)).ImportedWorkResume is not null)
+                await Task.Delay(25, timeout.Token);
+        }
+        finally { await secondService.StopAsync(); }
+    }
+
+    [Fact]
+    public async Task PublishedImportSpeakerLabelRequestResumesAfterRestart()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var appRoot = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
+        var configStore = new AppConfigStore(Path.Combine(root, "config", "appsettings.json"), Path.Combine(root, "documents"));
+        var config = new LiveAppConfig(configStore, await configStore.LoadOrCreateAsync());
+        var store = new SessionManifestStore(new ArtifactPathBuilder());
+        var (path, _) = await CreateQueuedRetainedImportAsync(store, config.Current);
+        var jobStore = new ExternalAudioImportJobStore(Path.Combine(Path.GetDirectoryName(path)!, "import-job.json"));
+        var job = (await jobStore.LoadAsync()).Job!;
+        await jobStore.SaveAsync(job with { State = ExternalAudioImportJobState.Published });
+        await SetPublishedStageStateAsync(store, path, StageExecutionState.Queued, StageExecutionState.Skipped);
+        var manifest = await store.LoadAsync(path);
+        await store.SaveAsync(manifest with { ProcessingOverrides = new MeetingProcessingOverrides(null, null)
+            { ForceSpeakerLabeling = true } }, path);
+
+        var firstFactory = new FakeWorkerProcessFactory();
+        var firstService = new ProcessingQueueService(config, store, new FileLogWriter(Path.Combine(root, "logs", "app.log")),
+            workerLaunchResolver: () => new WorkerLaunch("fake-worker.exe", string.Empty), workerProcessFactory: firstFactory,
+            isSpeakerLabelingAvailableProvider: () => true, importedRecoveryRetryDelay: TimeSpan.FromSeconds(2));
+        await firstService.EnqueueAsync(path);
+        var first = await firstFactory.WaitForStartAsync().WaitAsync(AsyncTestTimeout);
+        AssertWorkerHasStagedLease(Assert.Single(firstFactory.StartInfos), "diarization");
+        first.ExitCode = ImportedWorkRestageDeferredException.WorkerExitCode;
+        first.CompleteExit();
+        using var timeout = new CancellationTokenSource(AsyncTestTimeout);
+        MeetingSessionManifest waiting;
+        do
+        {
+            await Task.Delay(25, timeout.Token);
+            waiting = await store.LoadAsync(path, timeout.Token);
+        } while (waiting.ImportedWorkResume?.RetryAfterUtc is null);
+        Assert.Equal(ImportedWorkResumeStage.Diarization, waiting.ImportedWorkResume!.Stage);
+        await firstService.StopAsync();
+
+        var secondFactory = new FakeWorkerProcessFactory();
+        var secondService = new ProcessingQueueService(config, store, new FileLogWriter(Path.Combine(root, "logs", "app.log")),
+            workerLaunchResolver: () => new WorkerLaunch("fake-worker.exe", string.Empty), workerProcessFactory: secondFactory,
+            isSpeakerLabelingAvailableProvider: () => true, importedRecoveryRetryDelay: TimeSpan.FromMilliseconds(400));
+        try
+        {
+            await secondService.ResumePendingSessionsAsync(cancellationToken: timeout.Token);
+            var second = await secondFactory.WaitForStartAsync().WaitAsync(AsyncTestTimeout);
+            AssertWorkerHasStagedLease(Assert.Single(secondFactory.StartInfos), "diarization");
+            Assert.Contains(waiting.ImportedWorkResume.StagedWorkId!.Value.ToString("D"), secondFactory.StartInfos[0].Arguments);
+            second.CompleteExit();
+            while ((await store.LoadAsync(path, timeout.Token)).ImportedWorkResume is not null)
+                await Task.Delay(25, timeout.Token);
+        }
+        finally { await secondService.StopAsync(); }
+    }
+
+    [Fact]
+    public async Task PublishedFullPassCheckpointIsRetiredOnlyAfterTranscriptVerification()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        using var appRoot = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
+        var configStore = new AppConfigStore(Path.Combine(root, "config", "appsettings.json"), Path.Combine(root, "documents"));
+        var config = new LiveAppConfig(configStore, await configStore.LoadOrCreateAsync());
+        var store = new SessionManifestStore(new ArtifactPathBuilder());
+        var (path, receipt) = await CreateQueuedRetainedImportAsync(store, config.Current);
+        var jobStore = new ExternalAudioImportJobStore(Path.Combine(Path.GetDirectoryName(path)!, "import-job.json"));
+        var job = (await jobStore.LoadAsync()).Job!;
+        await jobStore.SaveAsync(job with { State = ExternalAudioImportJobState.Published });
+        await SetPublishedStageStateAsync(store, path, StageExecutionState.Skipped, StageExecutionState.Skipped);
+        var manifest = await store.LoadAsync(path);
+        const string stem = "recovered-import";
+        await store.SaveAsync(manifest with { ImportedSourceAudio = manifest.ImportedSourceAudio! with { OutputStem = stem },
+            ImportedWorkResume = new ImportedWorkResumeRequest(1, receipt.Intent, job.JobId, ImportedWorkResumeStage.FullPass,
+                null, null, null) }, path);
+        var sidecars = ArtifactPathBuilder.BuildTranscriptSidecarRoot(config.Current.TranscriptOutputDir);
+        Directory.CreateDirectory(sidecars);
+        await File.WriteAllTextAsync(Path.Combine(config.Current.TranscriptOutputDir, stem + ".md"), $"- Session ID: {manifest.SessionId}\n");
+        await File.WriteAllTextAsync(Path.Combine(sidecars, stem + ".json"),
+            $"{{\"sessionId\":\"{manifest.SessionId}\",\"segments\":[{{\"text\":\"hello\"}}]}}");
+        await File.WriteAllTextAsync(Path.Combine(sidecars, stem + ".ready"), "ready");
+        var factory = new FakeWorkerProcessFactory();
+        var service = new ProcessingQueueService(config, store, new FileLogWriter(Path.Combine(root, "logs", "app.log")),
+            workerLaunchResolver: () => new WorkerLaunch("fake-worker.exe", string.Empty), workerProcessFactory: factory);
+        try
+        {
+            await service.EnqueueAsync(path);
+            Assert.Null((await store.LoadAsync(path)).ImportedWorkResume);
+            Assert.Equal(0, factory.StartCount);
+            Assert.True(File.Exists(Path.Combine(sidecars, stem + ".json")));
+        }
+        finally { await service.StopAsync(); }
+    }
+
+    private static async Task<(string Path, ImportedWorkRetentionReceipt Receipt)> CreateQueuedRetainedImportAsync(
+        SessionManifestStore store, AppConfig config)
+    {
+        var path = await CreateCompletedQueuedManifestAsync(store, config.WorkDir, TimeSpan.FromMinutes(1));
+        var manifest = await store.LoadAsync(path);
+        var session = Path.GetDirectoryName(path)!;
+        var stage = Path.Combine(session, "processing", "imported-source.wav");
+        Directory.CreateDirectory(Path.GetDirectoryName(stage)!);
+        Directory.CreateDirectory(config.AudioOutputDir);
+        var source = Path.Combine(config.AudioOutputDir, "source.wav");
+        await File.WriteAllBytesAsync(source, new byte[1024]);
+        var sourceRoot = Path.Combine(config.WorkDir, "source-session");
+        Directory.CreateDirectory(sourceRoot);
+        await store.SaveAsync(new MeetingSessionManifest { SessionId = "source-session", State = SessionState.Published },
+            Path.Combine(sourceRoot, "manifest.json"));
+        var observation = ExternalAudioImportSourceObservation.Create(source, "source.wav", ExternalAudioImportMethod.FilePicker,
+            1024, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
+        var job = new ExternalAudioImportJob { JobId = Guid.NewGuid(), SessionId = manifest.SessionId, Source = observation,
+            StagedWorkIdentity = Path.Combine("processing", "imported-source.wav"), State = ExternalAudioImportJobState.Queued };
+        await new ExternalAudioImportJobStore(Path.Combine(session, "import-job.json")).SaveAsync(job);
+        await store.SaveAsync(manifest with { MergedAudioPath = stage,
+            ImportedSourceAudio = new ImportedSourceAudioInfo(source, 1024, DateTimeOffset.UtcNow,
+                "source.wav", ExternalAudioImportMethod.FilePicker, null, sourceRetained: true) }, path);
+        var receipt = new ImportedWorkRetentionReceipt(1, Guid.NewGuid(), job.JobId, manifest.SessionId, "source-session",
+            Path.Combine(config.WorkDir, "source-session", "manifest.json"), source, stage,
+            "12345678:0123456789ABCDEF", new string('A', 64), 1024,
+            new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc).Ticks);
+        await using (var held = await ImportedWorkRetentionJournal.TryCreateAsync(session, receipt, () => { }, default))
+            Assert.NotNull(held);
+        return (path, receipt);
+    }
 
     [Fact]
     public async Task ForcedPublishedSpeakerLabels_DispatchDiarizationEvenWhenLabelsAreNormallyDeferred()
@@ -1436,6 +1674,7 @@ public sealed class ProcessingQueueServiceTests
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
+        using var appRoot = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
 
         var configStore = new AppConfigStore(Path.Combine(root, "config", "appsettings.json"), Path.Combine(root, "documents"));
         var liveConfig = new LiveAppConfig(
@@ -1497,6 +1736,7 @@ public sealed class ProcessingQueueServiceTests
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
+        using var appRoot = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
 
         var configStore = new AppConfigStore(Path.Combine(root, "config", "appsettings.json"), Path.Combine(root, "documents"));
         var liveConfig = new LiveAppConfig(

@@ -32,6 +32,14 @@ public sealed record MeetingSessionManifest
 
     public ImportedSourceAudioInfo? ImportedSourceAudio { get; init; }
 
+    /// <summary>Durable request to resume an explicitly queued pass after import restaging is possible.</summary>
+    public ImportedWorkResumeRequest? ImportedWorkResume { get; init; }
+
+    /// <summary>Import recovery needs review; the timestamp starts its audio review period.</summary>
+    public DateTimeOffset? ImportedWorkReviewSinceUtc { get; init; }
+
+    public DateTimeOffset? ImportedWorkReviewRetryAfterUtc { get; init; }
+
     public string? ProjectName { get; init; }
 
     public IReadOnlyList<string> KeyAttendees { get; init; } = Array.Empty<string>();
@@ -113,6 +121,19 @@ public sealed record MeetingSessionManifest
 }
 
 public sealed record PendingPublishedAudioCleanup(string OriginalPath, string PublishedPath, string OriginalSha256, string PublishedSha256);
+
+public enum ImportedWorkResumeStage { FullPass = 0, Transcript = 1, Diarization = 2, Summary = 3 }
+
+public sealed record ImportedWorkResumeRequest(
+    int Version, Guid RetentionIntent, Guid ImportJobId, ImportedWorkResumeStage Stage,
+    Guid? StagedWorkId, string? StagedWorkRevision, DateTimeOffset? RetryAfterUtc)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsValid => Version == 1 && RetentionIntent != Guid.Empty && ImportJobId != Guid.Empty &&
+        Enum.IsDefined(Stage) &&
+        (StagedWorkId is null && StagedWorkRevision is null ||
+         StagedWorkId is { } id && id != Guid.Empty && !string.IsNullOrWhiteSpace(StagedWorkRevision) && StagedWorkRevision.Length <= 1024);
+}
 
 public sealed record AudioRetentionFileVersion(string Path, long Length, long LastWriteTimeUtcTicks, string? FileIdentity = null);
 

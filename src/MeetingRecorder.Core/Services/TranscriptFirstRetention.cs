@@ -164,12 +164,19 @@ internal static class TranscriptFirstRetention
         }
 
         var expire = HasExpired(verifiedAt, now, 120);
+        if (expire && await ImportedWorkSourceReference.HasActiveAsync(store, manifestPath, manifest.SessionId, config, token))
+            return result;
         if (!expire && !HasExpired(verifiedAt, now, 30) &&
             !EligibleForPressureEviction(manifest.EndedAtUtc ?? manifest.StartedAtUtc, now, playback,
                 availableFreeBytes ?? (path => new DriveInfo(Path.GetPathRoot(Path.GetFullPath(path))!).AvailableFreeSpace))) return result;
         var archive = MeetingCleanupExecutionService.GetArchiveRoot(AppDataPaths.GetManagedRecordingsRoot());
         if (MeetingRecoverySourceInspector.InputsWithinRoots([audio], [archive])) return result;
         var present = playback.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (expire && present.Length == 0 && manifest.PlaybackAudioExpiredAtUtc is not null)
+        {
+            await ImportedWorkSourceReference.PruneExpiredAsync(store, manifestPath, manifest.SessionId, audio, config, token);
+            return result;
+        }
         if (present.Any(path => !IsOwnedPath(path)) ||
             !CanProcessPlaybackParts(present.Length, playback.Count, expire, manifest.PlaybackAudioExpiryStartedAtUtc is not null)) return result;
         if (playback.Any(path => !isOneDrive(path))) return result;
@@ -179,11 +186,14 @@ internal static class TranscriptFirstRetention
         {
             var current = await store.LoadAsync(manifestPath, CancellationToken.None);
             await store.SaveAsync(current with { PlaybackAudioExpiredAtUtc = now, PlaybackAudioExpiryStartedAtUtc = null }, manifestPath, CancellationToken.None);
+            await ImportedWorkSourceReference.PruneExpiredAsync(store, manifestPath, manifest.SessionId, audio, config, token);
             return result;
         }
         var changed = await applyCloud(present, expire, CheckAdmission,
             expire ? async () =>
             {
+                if (await ImportedWorkSourceReference.HasActiveAsync(store, manifestPath, manifest.SessionId, config, token))
+                    throw new IOException("An imported recording still needs this playback audio.");
                 if (!ManifestlessAudioRetention.MatchesPresentVersions(manifest.AudioRetentionPlaybackVersions, playback))
                     throw new IOException("The recording changed before expiry; audio was kept.");
                 if (manifest.PlaybackAudioExpiryStartedAtUtc is not null) return;
@@ -196,6 +206,7 @@ internal static class TranscriptFirstRetention
             // Reload because work cleanup may have cleared capture references.
             var current = await store.LoadAsync(manifestPath, CancellationToken.None);
             await store.SaveAsync(current with { PlaybackAudioExpiredAtUtc = now, PlaybackAudioExpiryStartedAtUtc = null }, manifestPath, CancellationToken.None);
+            await ImportedWorkSourceReference.PruneExpiredAsync(store, manifestPath, manifest.SessionId, audio, config, token);
         }
         return result with { RetentionCandidates = 1, UnpinRequests = expire ? 0 : changed, CloudDeletionRequests = expire ? changed : 0 };
     }

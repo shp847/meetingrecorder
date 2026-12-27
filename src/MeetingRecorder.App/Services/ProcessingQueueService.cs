@@ -13,6 +13,8 @@ namespace MeetingRecorder.App.Services;
 internal sealed class ProcessingQueueService : IDisposable
 {
     private static readonly TimeSpan RecoverablePendingSessionStalenessThreshold = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan DefaultImportedRecoveryRetryDelay = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan DefaultImportedReviewRetryDelay = TimeSpan.FromMinutes(30);
     private const string UnverifiedPublishedArtifacts = "Published recording or transcript files need review.";
     private static readonly TimeSpan DefaultPublishTailEstimate = TimeSpan.FromSeconds(45);
     private const long MinimumRecoverableWaveChunkBytes = 44;
@@ -49,6 +51,9 @@ internal sealed class ProcessingQueueService : IDisposable
     private readonly HashSet<string> _gpuDiarizationManifestPaths = new(StringComparer.Ordinal);
     private readonly Dictionary<string, StagedBacklogWorkItem> _reservedStagedWorkByManifestPath = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ManifestMonitorState> _manifestMonitorsByPath = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _scheduledImportedRetries = new(StringComparer.OrdinalIgnoreCase);
+    private readonly TimeSpan _importedRecoveryRetryDelay;
+    private readonly TimeSpan _importedReviewRetryDelay;
     private readonly Dictionary<string, StageTimingAverage> _stageTimingAverages = new(StringComparer.OrdinalIgnoreCase);
     private List<StagedBacklogWorkItem> _stagedBacklogWorkItems = [];
     private bool _stagedBacklogWorkLoaded;
@@ -77,7 +82,9 @@ internal sealed class ProcessingQueueService : IDisposable
         Func<DateTimeOffset>? localNowProvider = null,
         ResourceCapacityMonitor? resourceCapacityMonitor = null,
         GpuCapacityMonitor? gpuCapacityMonitor = null,
-        Func<bool>? isGpuDiarizationReadyProvider = null)
+        Func<bool>? isGpuDiarizationReadyProvider = null,
+        TimeSpan? importedRecoveryRetryDelay = null,
+        TimeSpan? importedReviewRetryDelay = null)
     {
         _config = config;
         _manifestStore = manifestStore;
@@ -102,6 +109,12 @@ internal sealed class ProcessingQueueService : IDisposable
             HasEligibleStagedBacklogForCapacity);
         _gpuCapacityMonitor = gpuCapacityMonitor ?? new GpuCapacityMonitor(HasEligibleStagedBacklogForCapacity);
         _isGpuDiarizationReadyProvider = isGpuDiarizationReadyProvider ?? InspectDirectMlDiarizationReadiness;
+        _importedRecoveryRetryDelay = importedRecoveryRetryDelay ?? DefaultImportedRecoveryRetryDelay;
+        if (_importedRecoveryRetryDelay <= TimeSpan.Zero || _importedRecoveryRetryDelay > TimeSpan.FromDays(1))
+            throw new ArgumentOutOfRangeException(nameof(importedRecoveryRetryDelay));
+        _importedReviewRetryDelay = importedReviewRetryDelay ?? DefaultImportedReviewRetryDelay;
+        if (_importedReviewRetryDelay <= TimeSpan.Zero || _importedReviewRetryDelay > TimeSpan.FromDays(1))
+            throw new ArgumentOutOfRangeException(nameof(importedReviewRetryDelay));
         _statusSnapshot = new ProcessingQueueStatusSnapshot(
             ProcessingQueueRunState.Idle,
             ProcessingQueuePauseReason.None,
@@ -187,6 +200,8 @@ internal sealed class ProcessingQueueService : IDisposable
                 _config.Current.TranscriptOutputDir,
                 cancellationToken);
         var pending = importReconciliation.PendingManifestPaths.ToList();
+        foreach (var retainedPath in await FindPendingRetainedBacklogAsync(cancellationToken))
+            if (!pending.Contains(retainedPath, StringComparer.OrdinalIgnoreCase)) pending.Add(retainedPath);
         // Retired work is reconciled independently of the queued-recordings
         // preference, so an old summary job cannot keep a published meeting pending.
         var retiredPaths = await ReconcileObsoleteSummarySessionsAsync(cancellationToken);
@@ -218,6 +233,18 @@ internal sealed class ProcessingQueueService : IDisposable
                 continue;
             }
 
+            var pendingManifest = await _manifestStore.LoadAsync(manifestPath, cancellationToken);
+            if (pendingManifest.ImportedWorkReviewRetryAfterUtc is { } reviewAt && reviewAt > DateTimeOffset.UtcNow)
+            {
+                ScheduleImportedRetry(manifestPath, ProcessingWorkPriority.Normal, reviewAt, pendingManifest.ImportedWorkResume);
+                continue;
+            }
+            if (pendingManifest.ImportedWorkResume is { IsValid: true, RetryAfterUtc: { } retryAt } && retryAt > DateTimeOffset.UtcNow)
+            {
+                ScheduleImportedRetry(manifestPath, ProcessingWorkPriority.Normal, retryAt, pendingManifest.ImportedWorkResume);
+                continue;
+            }
+
             await EnqueueAsync(
                 manifestPath,
                 cleanupManifestPaths is not null && cleanupManifestPaths.Contains(manifestPath)
@@ -238,6 +265,7 @@ internal sealed class ProcessingQueueService : IDisposable
         foreach (var (path, manifest) in await LoadReadableManifestsAsync(_config.Current.WorkDir, cancellationToken))
         {
             if (manifest.State is not (SessionState.Queued or SessionState.Failed)) continue;
+            if (ImportedWorkRetentionReceipt.Exists(Path.GetDirectoryName(path)!)) continue;
             try
             {
                 using var lease = await MeetingWorkerLifetimeGuard.WaitAsync(path, cancellationToken)
@@ -313,8 +341,21 @@ internal sealed class ProcessingQueueService : IDisposable
             return;
         }
 
-        var queueEntry = await LoadBackgroundQueueEntryAsync(manifestPath, priority, cancellationToken);
+        if (await TryRetireCompletedImportedRequestAsync(manifestPath, cancellationToken)) return;
+
+        QueuedManifestStatusEntry queueEntry;
+        try { queueEntry = await LoadBackgroundQueueEntryAsync(manifestPath, priority, cancellationToken); }
+        catch (ImportedResumeReviewException)
+        {
+            _logger.Log("Imported audio retry needs review; its recorded work was preserved.");
+            PublishWorkCompletion(manifestPath, priority, succeeded: false, detail: "Imported audio retry needs review.");
+            return;
+        }
+        ImportedWorkResumeRequest? queuedResume = null;
+        try { queuedResume = (await _manifestStore.LoadAsync(manifestPath, cancellationToken)).ImportedWorkResume; }
+        catch (Exception error) when (error is IOException or JsonException or InvalidOperationException) { }
         if (queueEntry.StagedWork is null &&
+            queuedResume is null &&
             queueEntry.TranscriptionStatus.State == StageExecutionState.Succeeded &&
             queueEntry.PublishStatus.State == StageExecutionState.Succeeded)
         {
@@ -346,6 +387,35 @@ internal sealed class ProcessingQueueService : IDisposable
                 return;
             }
             if (await TryRetirePublishedSummaryWorkAsync(manifest, manifestPath, cancellationToken))
+                return;
+            }
+        }
+        var sessionRoot = Path.GetDirectoryName(manifestPath);
+        if (sessionRoot is not null && ImportedWorkRetentionReceipt.Exists(sessionRoot))
+        {
+            using var requestLease = await MeetingWorkerLifetimeGuard.WaitAsync(manifestPath, cancellationToken);
+            if (requestLease is null)
+            {
+                ScheduleImportedRetry(manifestPath, priority, DateTimeOffset.UtcNow + _importedRecoveryRetryDelay, queuedResume);
+                return;
+            }
+            var stage = queueEntry.StagedWork is null ? SessionProcessingStage.FullPass : ToSessionProcessingStage(queueEntry.StagedWork.Stage);
+            var prepared = await ImportedWorkResumeCoordinator.PrepareAsync(_manifestStore, manifestPath, _config.Current,
+                ToImportedResumeStage(stage), queueEntry.StagedWork?.WorkId, queueEntry.StagedWork?.InputRevision,
+                DateTimeOffset.UtcNow, cancellationToken);
+            if (prepared.Outcome == ImportedWorkResumeCoordinator.Outcome.Deferred)
+            {
+                var retryAt = DateTimeOffset.UtcNow + _importedRecoveryRetryDelay;
+                if (prepared.Request?.RetryAfterUtc is { } later && later > retryAt) retryAt = later;
+                if (prepared.RetryAfter is { } reviewRetry && reviewRetry > retryAt) retryAt = reviewRetry;
+                ScheduleImportedRetry(manifestPath, priority, retryAt, prepared.Request ?? queuedResume);
+                return;
+            }
+            if (prepared.Outcome == ImportedWorkResumeCoordinator.Outcome.Review)
+            {
+                var review = await RecordImportedReviewAsync(manifestPath, prepared.Request ?? queuedResume, cancellationToken);
+                ScheduleImportedRetry(manifestPath, priority, review.RetryAt, review.Request);
+                if (review.First) PublishWorkCompletion(manifestPath, priority, succeeded: false, detail: ImportedWorkResumeCoordinator.ReviewMessage);
                 return;
             }
         }
@@ -771,12 +841,48 @@ internal sealed class ProcessingQueueService : IDisposable
         var stagedWork = GetReservedStagedWork(manifestPath);
         if (stagedWork is not null)
         {
+            var selectedWork = stagedWork;
             stagedWork = await TryLeaseStagedWorkAsync(stagedWork, cancellationToken);
             if (stagedWork is null)
             {
                 _logger.Log($"Skipped staged queue work for '{manifestPath}' because its durable lease is no longer current.");
+                RemoveQueuedEntryAfterFailure(manifestPath);
+                if (selectedWork.RetryAfterUtc is { } retry && retry > DateTimeOffset.UtcNow)
+                {
+                    var current = await _manifestStore.LoadAsync(manifestPath, cancellationToken);
+                    if (current.ImportedWorkResume is { IsValid: true } savedRequest)
+                        ScheduleImportedRetry(manifestPath, workPriority, retry, savedRequest);
+                }
                 return;
             }
+        }
+
+        var requestedStage = stagedWork is null ? SessionProcessingStage.FullPass : ToSessionProcessingStage(stagedWork.Stage);
+        var preparation = await ImportedWorkResumeCoordinator.PrepareAsync(_manifestStore, manifestPath, _config.Current,
+            ToImportedResumeStage(requestedStage), stagedWork?.WorkId, stagedWork?.InputRevision,
+            DateTimeOffset.UtcNow, cancellationToken);
+        if (preparation.Outcome is ImportedWorkResumeCoordinator.Outcome.Deferred or ImportedWorkResumeCoordinator.Outcome.Review)
+        {
+            var deferred = preparation.Outcome == ImportedWorkResumeCoordinator.Outcome.Deferred;
+            var retryAt = DateTimeOffset.UtcNow + _importedRecoveryRetryDelay;
+            if (preparation.Request?.RetryAfterUtc is { } later && later > retryAt) retryAt = later;
+            if (preparation.RetryAfter is { } reviewRetry && reviewRetry > retryAt) retryAt = reviewRetry;
+            var retryRequest = preparation.Request;
+            var firstReview = false;
+            if (!deferred)
+            {
+                var review = await RecordImportedReviewAsync(manifestPath, preparation.Request, cancellationToken);
+                retryAt = review.RetryAt;
+                retryRequest = review.Request;
+                firstReview = review.First;
+            }
+            await CompleteStagedWorkAsync(stagedWork, StagedBacklogWorkState.Retryable,
+                deferred ? "Imported audio recovery is waiting for a safe retry." : "Imported audio recovery needs review.",
+                cancellationToken, retryAt);
+            RemoveQueuedEntryAfterFailure(manifestPath);
+            ScheduleImportedRetry(manifestPath, workPriority, retryAt, retryRequest);
+            if (firstReview) PublishWorkCompletion(manifestPath, workPriority, succeeded: false, detail: ImportedWorkResumeCoordinator.ReviewMessage);
+            return;
         }
 
         await ApplyDeferredSpeakerLabelingIfConfiguredAsync(manifestPath, cancellationToken);
@@ -809,6 +915,8 @@ internal sealed class ProcessingQueueService : IDisposable
                 StagedBacklogWorkState.Retryable,
                 "The worker was preempted before its staged receipt could be recorded.",
                 cancellationToken);
+            if (preparation.Request is not null)
+                await EnqueueAsync(manifestPath, workPriority, cancellationToken);
             return;
         }
 
@@ -816,23 +924,65 @@ internal sealed class ProcessingQueueService : IDisposable
         {
             if (stagedWork is not null && !HasMatchingStagedWorkReceipt(workerResult.Receipt, stagedWork))
             {
+                var retryAt = DateTimeOffset.UtcNow + _importedRecoveryRetryDelay;
                 await CompleteStagedWorkAsync(
                     stagedWork,
                     StagedBacklogWorkState.Retryable,
                     "The worker exited without a matching staged-work receipt.",
-                    cancellationToken);
+                    cancellationToken, preparation.Request is null ? null : retryAt);
+                if (preparation.Request is { } uncertainRequest)
+                {
+                    using var uncertainLease = await MeetingWorkerLifetimeGuard.WaitAsync(manifestPath, cancellationToken);
+                    if (uncertainLease is not null)
+                        await ImportedWorkResumeCoordinator.UpdateAsync(_manifestStore, manifestPath, uncertainRequest,
+                            retryAt, completed: false, cancellationToken);
+                    ScheduleImportedRetry(manifestPath, workPriority, retryAt, uncertainRequest);
+                }
                 PublishWorkCompletion(manifestPath, workPriority, succeeded: false, detail: "Staged worker receipt needs retry.");
                 return;
             }
 
             await CompleteStagedWorkAsync(stagedWork, StagedBacklogWorkState.Succeeded, null, cancellationToken);
+            if (preparation.Request is { } completedRequest)
+            {
+                using var completedLease = await MeetingWorkerLifetimeGuard.WaitAsync(manifestPath, cancellationToken);
+                if (completedLease is null || !await ImportedWorkResumeCoordinator.UpdateAsync(_manifestStore, manifestPath,
+                    completedRequest, null, completed: true, cancellationToken))
+                    _logger.Log("Completed imported audio request remains recorded for reconciliation.");
+            }
             await ClearRushProcessingRequestIfCompletedAsync(manifestPath, cancellationToken);
             PublishWorkCompletion(manifestPath, workPriority, succeeded: true, detail: null);
             await EnqueueNextStagedPassAfterSuccessAsync(manifestPath, stagedWork, cancellationToken);
             return;
         }
 
-        if (await TryRecoverFromDiarizationWorkerCrashAsync(manifestPath, workerResult, cancellationToken))
+        if (workerResult.ExitCode == ImportedWorkRestageDeferredException.WorkerExitCode && preparation.Request is { } request)
+        {
+            var retryAt = DateTimeOffset.UtcNow + _importedRecoveryRetryDelay;
+            using (var deferredLease = await MeetingWorkerLifetimeGuard.WaitAsync(manifestPath, cancellationToken))
+            {
+                if (deferredLease is not null)
+                    await ImportedWorkResumeCoordinator.UpdateAsync(_manifestStore, manifestPath, request, retryAt, completed: false, cancellationToken);
+            }
+            await CompleteStagedWorkAsync(stagedWork, StagedBacklogWorkState.Retryable,
+                "Imported audio recovery is waiting for a safe retry.", cancellationToken, retryAt);
+            ScheduleImportedRetry(manifestPath, workPriority, retryAt, request);
+            return;
+        }
+
+        if (workerResult.ExitCode == ImportedWorkRestageReviewException.WorkerExitCode && preparation.Request is { } reviewRequest)
+        {
+            using var reviewLease = await MeetingWorkerLifetimeGuard.WaitAsync(manifestPath, cancellationToken);
+            if (reviewLease is null) throw new IOException("Imported recovery review lease is unavailable.");
+            var review = await RecordImportedReviewAsync(manifestPath, reviewRequest, cancellationToken);
+            await CompleteStagedWorkAsync(stagedWork, StagedBacklogWorkState.Retryable,
+                "Imported audio recovery needs review.", cancellationToken, review.RetryAt);
+            ScheduleImportedRetry(manifestPath, workPriority, review.RetryAt, review.Request);
+            if (review.First) PublishWorkCompletion(manifestPath, workPriority, succeeded: false, detail: ImportedWorkResumeCoordinator.ReviewMessage);
+            return;
+        }
+
+        if (preparation.Request is null && await TryRecoverFromDiarizationWorkerCrashAsync(manifestPath, workerResult, cancellationToken))
         {
             await ClearRushProcessingRequestIfCompletedAsync(manifestPath, cancellationToken);
             PublishWorkCompletion(manifestPath, workPriority, succeeded: true, detail: "Recovered from worker crash.");
@@ -840,6 +990,17 @@ internal sealed class ProcessingQueueService : IDisposable
         }
 
         LogWorkerFailure(manifestPath, workerResult);
+        if (preparation.Request is { } failedRequest)
+        {
+            using var failedLease = await MeetingWorkerLifetimeGuard.WaitAsync(manifestPath, cancellationToken);
+            if (failedLease is null) throw new IOException("Imported recovery review lease is unavailable.");
+            var review = await RecordImportedReviewAsync(manifestPath, failedRequest, cancellationToken);
+            await CompleteStagedWorkAsync(stagedWork, StagedBacklogWorkState.Retryable,
+                "Imported processing needs review.", cancellationToken, review.RetryAt);
+            ScheduleImportedRetry(manifestPath, workPriority, review.RetryAt, review.Request);
+            if (review.First) PublishWorkCompletion(manifestPath, workPriority, succeeded: false, detail: ImportedWorkResumeCoordinator.ReviewMessage);
+            return;
+        }
         await CompleteStagedWorkAsync(
             stagedWork,
             StagedBacklogWorkState.Retryable,
@@ -1209,6 +1370,7 @@ internal sealed class ProcessingQueueService : IDisposable
             {
                 continue;
             }
+            if (ImportedWorkRetentionReceipt.Exists(sessionRoot)) continue;
 
             var archivePath = BuildArchivedSessionRootPath(manifest, sessionRoot);
             Directory.CreateDirectory(Path.GetDirectoryName(archivePath) ?? throw new InvalidOperationException("Archive path must include a parent directory."));
@@ -1985,6 +2147,8 @@ internal sealed class ProcessingQueueService : IDisposable
     {
         try
         {
+            var root = Path.GetDirectoryName(manifestPath);
+            if (root is not null && ImportedWorkRetentionReceipt.Exists(root)) return false;
             var manifest = await _manifestStore.LoadAsync(manifestPath, cancellationToken);
             return IsSupersededImportedReprocessManifest(manifest);
         }
@@ -2261,16 +2425,127 @@ internal sealed class ProcessingQueueService : IDisposable
         try
         {
             var manifest = await _manifestStore.LoadAsync(manifestPath, cancellationToken);
-            var stagedWork = await GetOrCreateBackgroundStagedWorkAsync(manifest, manifestPath, cancellationToken);
+            var stagedWork = manifest.ImportedWorkResume is { } request
+                ? await FindRecordedImportedWorkAsync(manifest, manifestPath, request, cancellationToken)
+                : await GetOrCreateBackgroundStagedWorkAsync(manifest, manifestPath, cancellationToken);
             return CreateQueueEntry(manifest, manifestPath, priority) with { StagedWork = stagedWork };
         }
-        catch (Exception exception) when (exception is IOException or JsonException or InvalidOperationException)
+        catch (Exception exception) when (exception is (IOException or JsonException or InvalidOperationException) && exception is not ImportedResumeReviewException)
         {
             // The legacy full-pass queue remains the safe recovery route when a
             // manifest cannot be read or the staged ledger is preserved for
             // repair. Never reinterpret unreadable user work as an empty queue.
             return await LoadQueueEntryAsync(manifestPath, priority, cancellationToken);
         }
+    }
+
+    private async Task<StagedBacklogWorkItem?> FindRecordedImportedWorkAsync(MeetingSessionManifest manifest,
+        string manifestPath, ImportedWorkResumeRequest request, CancellationToken token)
+    {
+        if (!request.IsValid) throw new ImportedResumeReviewException();
+        if (request.StagedWorkId is null)
+        {
+            if (request.Stage != ImportedWorkResumeStage.FullPass) throw new ImportedResumeReviewException();
+            return null;
+        }
+        if (!await EnsureStagedBacklogWorkLoadedAsync(token)) throw new ImportedResumeReviewException();
+        await _stagedBacklogWorkGate.WaitAsync(token);
+        try
+        {
+            var matches = _stagedBacklogWorkItems.Where(item => item.WorkId == request.StagedWorkId).Take(2).ToArray();
+            if (matches.Length != 1) throw new ImportedResumeReviewException();
+            var work = matches[0];
+            if (work.SessionId != manifest.SessionId || work.ManifestToken != BuildManifestToken(manifestPath) ||
+                work.InputRevision != request.StagedWorkRevision || ToImportedResumeStage(ToSessionProcessingStage(work.Stage)) != request.Stage ||
+                work.State is not (StagedBacklogWorkState.Pending or StagedBacklogWorkState.Retryable))
+                throw new ImportedResumeReviewException();
+            return work;
+        }
+        finally { _stagedBacklogWorkGate.Release(); }
+    }
+
+    // A crash may occur after the staged success receipt is durable but before
+    // the manifest request is cleared. Do not rerun that completed pass.
+    private async Task<bool> TryRetireCompletedImportedRequestAsync(string manifestPath, CancellationToken token)
+    {
+        MeetingSessionManifest manifest;
+        try { manifest = await _manifestStore.LoadAsync(manifestPath, token); }
+        catch (Exception error) when (error is IOException or JsonException or InvalidOperationException) { return false; }
+        if (manifest.ImportedWorkResume is not { IsValid: true } request) return false;
+        if (request is { Stage: ImportedWorkResumeStage.FullPass, StagedWorkId: null })
+        {
+            try { return await TryRetireCompletedImportedFullPassAsync(manifestPath, request, token); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException)
+            { return false; }
+        }
+        if (request.StagedWorkId is not { } id || !await EnsureStagedBacklogWorkLoadedAsync(token)) return false;
+        await _stagedBacklogWorkGate.WaitAsync(token);
+        bool succeeded;
+        try
+        {
+            var matches = _stagedBacklogWorkItems.Where(item => item.WorkId == id).Take(2).ToArray();
+            succeeded = matches.Length == 1 && matches[0].State == StagedBacklogWorkState.Succeeded &&
+                matches[0].SessionId == manifest.SessionId && matches[0].ManifestToken == BuildManifestToken(manifestPath) &&
+                matches[0].InputRevision == request.StagedWorkRevision &&
+                ToImportedResumeStage(ToSessionProcessingStage(matches[0].Stage)) == request.Stage;
+        }
+        finally { _stagedBacklogWorkGate.Release(); }
+        if (!succeeded) return false;
+        using var worker = await MeetingWorkerLifetimeGuard.WaitAsync(manifestPath, token);
+        if (worker is null) return false;
+        var current = await _manifestStore.LoadAsync(manifestPath, token);
+        if (current.ImportedWorkResume is not { } currentRequest ||
+            !ImportedWorkResumeCoordinator.SameRequest(currentRequest, request) ||
+            !await ImportedWorkResumeCoordinator.UpdateAsync(_manifestStore, manifestPath,
+                request, null, completed: true, token)) return false;
+        // A newer explicit request may have reset the stage after that receipt.
+        // Clear the old checkpoint, then allow the new request through.
+        return request.Stage switch
+        {
+            ImportedWorkResumeStage.Transcript or ImportedWorkResumeStage.FullPass =>
+                current.TranscriptionStatus.State != StageExecutionState.Queued && current.PublishStatus.State != StageExecutionState.Queued,
+            ImportedWorkResumeStage.Diarization => current.DiarizationStatus.State != StageExecutionState.Queued,
+            ImportedWorkResumeStage.Summary => current.SummarizationStatus.State != StageExecutionState.Queued,
+            _ => true,
+        };
+    }
+
+    private async Task<bool> TryRetireCompletedImportedFullPassAsync(string manifestPath,
+        ImportedWorkResumeRequest expected, CancellationToken token)
+    {
+        if (!MeetingRecoverySourceInspector.InputsWithinRoots([manifestPath], [_config.Current.WorkDir])) return false;
+        using var worker = await MeetingWorkerLifetimeGuard.WaitAsync(manifestPath, token);
+        if (worker is null) return false;
+        using var sessionParents = CloudProtectedDirectoryChain.Open(_config.Current.WorkDir, Path.GetDirectoryName(manifestPath)!);
+        await using var mutation = MeetingArtifactMutationLock.TryAcquire(manifestPath);
+        if (mutation is null) return false;
+        var manifest = await _manifestStore.LoadAsync(manifestPath, token);
+        if (manifest.ImportedWorkResume is not { } current || !ImportedWorkResumeCoordinator.SameRequest(current, expected) ||
+            manifest.State != SessionState.Published || manifest.TranscriptionStatus.State != StageExecutionState.Succeeded ||
+            manifest.PublishStatus.State != StageExecutionState.Succeeded ||
+            manifest.ProcessingOverrides is { ForceTranscription: true } or { ForceSpeakerLabeling: true } or { RecoverPartialAudio: true } ||
+            manifest.ImportedSourceAudio?.OutputStem is not { Length: > 0 } stem || Path.GetFileName(stem) != stem) return false;
+        var jobPath = Path.Combine(Path.GetDirectoryName(manifestPath)!, "import-job.json");
+        if (!CloudFileStorageOptimizer.IsLocalContentReadable(jobPath)) return false;
+        await using var jobLock = File.Open(jobPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var job = (await new ExternalAudioImportJobStore(jobPath).LoadAsync(token)).Job;
+        if (job is null || job.JobId != expected.ImportJobId || job.State != ExternalAudioImportJobState.Published) return false;
+        var markdown = Path.Combine(_config.Current.TranscriptOutputDir, stem + ".md");
+        var sidecars = ArtifactPathBuilder.BuildTranscriptSidecarRoot(_config.Current.TranscriptOutputDir);
+        var json = Path.Combine(sidecars, stem + ".json");
+        var ready = Path.Combine(sidecars, stem + ".ready");
+        if (!Directory.Exists(_config.Current.TranscriptOutputDir) || !Directory.Exists(sidecars)) return false;
+        using var textParents = CloudProtectedDirectoryChain.Open(_config.Current.TranscriptOutputDir, _config.Current.TranscriptOutputDir);
+        using var sidecarParents = CloudProtectedDirectoryChain.Open(_config.Current.TranscriptOutputDir, sidecars);
+        if (!await TranscriptFirstRetention.HasVerifiedTranscriptAsync(markdown, json, ready, manifest.SessionId, token)) return false;
+        await using var markdownLock = File.Open(markdown, FileMode.Open, FileAccess.Read, FileShare.Read);
+        await using var jsonLock = File.Open(json, FileMode.Open, FileAccess.Read, FileShare.Read);
+        await using var readyLock = File.Open(ready, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (!await TranscriptFirstRetention.HasVerifiedTranscriptAsync(markdown, json, ready, manifest.SessionId, token)) return false;
+        await _manifestStore.SaveAsync(manifest with { ImportedWorkResume = null, ImportedWorkReviewSinceUtc = null,
+            ImportedWorkReviewRetryAfterUtc = null,
+            ErrorSummary = manifest.ErrorSummary == ImportedWorkResumeCoordinator.ReviewMessage ? null : manifest.ErrorSummary }, manifestPath, token);
+        return true;
     }
 
     private async Task<bool> EnsureStagedBacklogWorkLoadedAsync(CancellationToken cancellationToken)
@@ -2321,6 +2596,34 @@ internal sealed class ProcessingQueueService : IDisposable
         {
             _stagedBacklogWorkGate.Release();
         }
+    }
+
+    // The app may stop after recording staged work but before source-lock
+    // admission writes its manifest checkpoint. Revisit that exact work on restart.
+    private async Task<IReadOnlyList<string>> FindPendingRetainedBacklogAsync(CancellationToken token)
+    {
+        if (!await EnsureStagedBacklogWorkLoadedAsync(token)) return [];
+        StagedBacklogWorkItem[] outstanding;
+        await _stagedBacklogWorkGate.WaitAsync(token);
+        try { outstanding = _stagedBacklogWorkItems.Where(work => work.State is StagedBacklogWorkState.Pending or StagedBacklogWorkState.Retryable).ToArray(); }
+        finally { _stagedBacklogWorkGate.Release(); }
+        if (outstanding.Length == 0) return [];
+        var result = new List<string>();
+        foreach (var (path, manifest) in await LoadReadableManifestsAsync(_config.Current.WorkDir, token))
+        {
+            token.ThrowIfCancellationRequested();
+            if ((manifest.State == SessionState.Failed && manifest.ImportedWorkReviewSinceUtc is null) ||
+                manifest.ImportedSourceAudio is null || manifest.ImportedWorkResume is not null ||
+                !ImportedWorkRetentionReceipt.Exists(Path.GetDirectoryName(path)!)) continue;
+            var stage = ResolveNextBackgroundStage(manifest);
+            if (stage is null) continue;
+            var stagedStage = ToStagedBacklogWorkStage(stage.Value);
+            var revision = BuildStagedWorkInputRevision(manifest, stagedStage);
+            var tokenForPath = BuildManifestToken(path);
+            if (outstanding.Any(work => work.SessionId == manifest.SessionId && work.ManifestToken == tokenForPath &&
+                    work.Stage == stagedStage && work.InputRevision == revision)) result.Add(path);
+        }
+        return result;
     }
 
     private async Task<StagedBacklogWorkItem?> GetOrCreateBackgroundStagedWorkAsync(
@@ -2431,6 +2734,70 @@ internal sealed class ProcessingQueueService : IDisposable
         _ => SessionProcessingStage.FullPass,
     };
 
+    private static ImportedWorkResumeStage ToImportedResumeStage(SessionProcessingStage stage) => stage switch
+    {
+        SessionProcessingStage.FullPass => ImportedWorkResumeStage.FullPass,
+        SessionProcessingStage.Transcript => ImportedWorkResumeStage.Transcript,
+        SessionProcessingStage.Diarization => ImportedWorkResumeStage.Diarization,
+        SessionProcessingStage.Summary => ImportedWorkResumeStage.Summary,
+        _ => throw new ArgumentOutOfRangeException(nameof(stage)),
+    };
+
+    private async Task<(DateTimeOffset RetryAt, ImportedWorkResumeRequest? Request, bool First)> RecordImportedReviewAsync(
+        string manifestPath, ImportedWorkResumeRequest? expected, CancellationToken token)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var manifest = await _manifestStore.LoadAsync(manifestPath, token);
+        var delay = manifest.ImportedWorkReviewSinceUtc is { } since && TranscriptFirstRetention.HasExpired(since, now, 60)
+            ? TimeSpan.FromDays(1) : _importedReviewRetryDelay;
+        var retryAt = now + delay;
+        var result = await ImportedWorkResumeCoordinator.MarkReviewAsync(_manifestStore, manifestPath,
+            expected, now, retryAt, token);
+        return result.Recorded ? (retryAt, result.Request, result.First) :
+            (now + _importedRecoveryRetryDelay, expected, false);
+    }
+
+    private void ScheduleImportedRetry(string manifestPath, ProcessingWorkPriority priority, DateTimeOffset retryAt,
+        ImportedWorkResumeRequest? expected = null)
+    {
+        lock (_processSyncRoot)
+            if (!_scheduledImportedRetries.Add(manifestPath)) return;
+        var token = _shutdownCts.Token;
+        _ = Task.Run(async () =>
+        {
+            var removed = false;
+            try
+            {
+                var delay = retryAt - DateTimeOffset.UtcNow;
+                if (delay > TimeSpan.Zero) await Task.Delay(delay, token);
+                lock (_processSyncRoot) _scheduledImportedRetries.Remove(manifestPath);
+                removed = true;
+                token.ThrowIfCancellationRequested();
+                var manifest = await _manifestStore.LoadAsync(manifestPath, token);
+                if ((manifest.State == SessionState.Failed && manifest.ImportedWorkReviewSinceUtc is null) || manifest.ImportedSourceAudio is null ||
+                    !ImportedWorkRetentionReceipt.Exists(Path.GetDirectoryName(manifestPath)!) ||
+                    expected is not null && (manifest.ImportedWorkResume is not { } current ||
+                        !ImportedWorkResumeCoordinator.SameRequest(current, expected))) return;
+                await EnqueueAsync(manifestPath, priority, token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+            {
+                _logger.Log($"Imported audio retry will be checked again: {error.GetType().Name}.");
+                if (!removed)
+                {
+                    lock (_processSyncRoot) _scheduledImportedRetries.Remove(manifestPath);
+                    removed = true;
+                }
+                if (!token.IsCancellationRequested)
+                    ScheduleImportedRetry(manifestPath, priority, DateTimeOffset.UtcNow + _importedRecoveryRetryDelay, expected);
+            }
+            finally { if (!removed) lock (_processSyncRoot) _scheduledImportedRetries.Remove(manifestPath); }
+        }, token);
+    }
+
     private static string BuildStagedWorkInputRevision(
         MeetingSessionManifest manifest,
         StagedBacklogWorkStage stage) =>
@@ -2523,7 +2890,8 @@ internal sealed class ProcessingQueueService : IDisposable
         StagedBacklogWorkItem? stagedWork,
         StagedBacklogWorkState outcome,
         string? reason,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DateTimeOffset? retryAfter = null)
     {
         if (stagedWork is null)
         {
@@ -2543,7 +2911,7 @@ internal sealed class ProcessingQueueService : IDisposable
                     : string.Empty,
                 reason,
                 retryAfterUtc: outcome == StagedBacklogWorkState.Retryable
-                    ? DateTimeOffset.UtcNow
+                    ? retryAfter ?? DateTimeOffset.UtcNow
                     : null);
             if (!transition.Applied)
             {
@@ -2747,6 +3115,7 @@ internal sealed class ProcessingQueueService : IDisposable
         lock (_processSyncRoot)
         {
             RemoveQueuedEntryLocked(manifestPath);
+            _reservedStagedWorkByManifestPath.Remove(manifestPath);
             snapshotToPublish = UpdateStatusSnapshotLocked(DateTimeOffset.UtcNow);
         }
 
@@ -3774,6 +4143,8 @@ internal sealed record BacklogRushResult(
     int DeferredMeetingCount,
     bool FutureMeetingsDeferred,
     bool InterruptedCurrentDiarization);
+
+internal sealed class ImportedResumeReviewException : InvalidOperationException;
 
 internal sealed record WorkerLaunchConfigSnapshot(
     InferenceAccelerationPreference DiarizationAccelerationPreference,
