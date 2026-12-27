@@ -18,8 +18,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
     private bool? _sessionPressure;
     private string? _lastImportedSession;
     private long? _lastImportedBytes;
-    private const int SessionOrderVersion = 2;
-    private const int ManifestlessOrderVersion = 1;
+    private const int SessionOrderVersion = 3;
+    private const int ManifestlessOrderVersion = 2;
     private const int ImportedOrderVersion = 1;
     private sealed record Cursor(string? LastSession, string? LastManifestlessStem, bool? ManifestlessPressure = null,
         bool? SessionPressure = null, int SessionOrderVersion = 0, int ManifestlessOrderVersion = 0,
@@ -60,24 +60,30 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         return index < 0 ? 0 : index;
     }
 
-    private static long PlaybackSize(MeetingOutputRecord record)
+    private static long PlaybackSize(MeetingOutputRecord record, Func<string, bool>? isLocal = null)
     {
-        try { return string.IsNullOrWhiteSpace(record.AudioPath) ? 0 : new FileInfo(record.AudioPath).Length; }
+        try
+        {
+            if (string.IsNullOrWhiteSpace(record.AudioPath) ||
+                !(isLocal ?? CloudFileStorageOptimizer.IsLocalContentReadable)(record.AudioPath)) return 0;
+            return new FileInfo(record.AudioPath).Length;
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return 0; }
     }
 
-    internal static MeetingOutputRecord[] OrderManifestless(IEnumerable<MeetingOutputRecord> records) =>
-        records.OrderByDescending(PlaybackSize).ThenBy(record => record.Stem, StringComparer.OrdinalIgnoreCase).ToArray();
+    internal static MeetingOutputRecord[] OrderManifestless(IEnumerable<MeetingOutputRecord> records, Func<string, bool>? isLocal = null) =>
+        records.OrderByDescending(record => PlaybackSize(record, isLocal)).ThenBy(record => record.Stem, StringComparer.OrdinalIgnoreCase).ToArray();
 
     internal sealed record SessionOrder(string Path, bool IsPartial, long PlaybackBytes);
 
-    internal static SessionOrder[] OrderSessions(IEnumerable<string> sessions, IEnumerable<MeetingOutputRecord> records)
+    internal static SessionOrder[] OrderSessions(IEnumerable<string> sessions, IEnumerable<MeetingOutputRecord> records,
+        Func<string, bool>? isLocal = null)
     {
         var linked = records.Where(record => !string.IsNullOrWhiteSpace(record.ManifestPath)).ToArray();
         var properties = linked
             .GroupBy(record => record.ManifestPath!, StringComparer.OrdinalIgnoreCase)
             .ToDictionary(group => group.Key, group => (Partial: group.Any(record => record.IsPartialRecovery),
-                Bytes: group.Max(PlaybackSize)), StringComparer.OrdinalIgnoreCase);
+                Bytes: group.Max(record => PlaybackSize(record, isLocal))), StringComparer.OrdinalIgnoreCase);
         return sessions.Select(session =>
             {
                 var value = properties.GetValueOrDefault(Path.Combine(session, "manifest.json"));

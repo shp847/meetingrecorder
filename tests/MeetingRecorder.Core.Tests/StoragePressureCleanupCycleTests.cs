@@ -7,6 +7,50 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class StoragePressureCleanupCycleTests
 {
     [Fact]
+    public void PlaybackRotationPrioritizesLocalFilesOverLargerCloudOnlyPlaceholders()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            MeetingOutputRecord Record(string stem, int bytes)
+            {
+                var path = Path.Combine(root, stem + ".wav");
+                using (var file = File.Create(path)) file.SetLength(bytes);
+                return new MeetingOutputRecord(stem, stem, DateTimeOffset.UtcNow, MeetingPlatform.Manual,
+                    null, path, null, null, null, null, null, [], false, null);
+            }
+            var records = new[] { Record("cloud", 300), Record("local-small", 10), Record("local-large", 20) };
+            var ordered = PublishedSessionCleanupCycle.OrderManifestless(records, path => !path.EndsWith("cloud.wav", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(new[] { "local-large", "local-small", "cloud" }, ordered.Select(item => item.Stem));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void LinkedSessionRotationPrioritizesLocalFilesOverCloudOnlyPlaceholders()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            MeetingOutputRecord Record(string stem, int bytes)
+            {
+                var audio = Path.Combine(root, stem + ".wav");
+                using (var file = File.Create(audio)) file.SetLength(bytes);
+                return new MeetingOutputRecord(stem, stem, DateTimeOffset.UtcNow, MeetingPlatform.Manual,
+                    null, audio, null, null, null, Path.Combine(root, stem, "manifest.json"), null, [], false, null);
+            }
+            var records = new[] { Record("cloud", 300), Record("local", 20) };
+            var sessions = new[] { Path.Combine(root, "cloud"), Path.Combine(root, "local") };
+            var ordered = PublishedSessionCleanupCycle.OrderSessions(sessions, records,
+                path => !path.EndsWith("cloud.wav", StringComparison.OrdinalIgnoreCase));
+            Assert.Equal(new[] { "local", "cloud" }, ordered.Select(item => Path.GetFileName(item.Path)));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public async Task ImportedCandidatesRotateLargestFirstAcrossRestartAndRemoval()
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
@@ -47,14 +91,14 @@ public sealed class StoragePressureCleanupCycleTests
             Directory.CreateDirectory(audio); Directory.CreateDirectory(transcripts);
             for (var i = 0; i < 32; i++) Directory.CreateDirectory(Path.Combine(work, $"session-{i:000}"));
             var cursorPath = Path.Combine(work, ".published-cleanup-cursor.json");
-            await File.WriteAllTextAsync(cursorPath, "{\"LastSession\":\"session-020\",\"SessionPressure\":false,\"SessionOrderVersion\":1}");
+            await File.WriteAllTextAsync(cursorPath, "{\"LastSession\":\"session-020\",\"SessionPressure\":false,\"SessionOrderVersion\":2}");
             var config = new AppConfig { WorkDir = work, AudioOutputDir = audio, TranscriptOutputDir = transcripts };
             var cycle = new PublishedSessionCleanupCycle(new SessionManifestStore(new ArtifactPathBuilder()));
             await cycle.RunAsync(work, audio, () => true, CancellationToken.None, retentionConfig: config,
                 availableFreeBytes: _ => 30L * 1024 * 1024 * 1024);
             using var cursor = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(cursorPath));
             Assert.Equal("session-031", cursor.RootElement.GetProperty("LastSession").GetString());
-            Assert.Equal(2, cursor.RootElement.GetProperty("SessionOrderVersion").GetInt32());
+            Assert.Equal(3, cursor.RootElement.GetProperty("SessionOrderVersion").GetInt32());
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }
