@@ -11,11 +11,14 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
     private string? _lastSession;
     private string? _workRoot;
     private string? _lastManifestlessStem;
+    private long? _lastManifestlessBytes;
     private bool? _manifestlessPressure;
     private bool? _sessionPressure;
     private const int SessionOrderVersion = 1;
+    private const int ManifestlessOrderVersion = 1;
     private sealed record Cursor(string? LastSession, string? LastManifestlessStem, bool? ManifestlessPressure = null,
-        bool? SessionPressure = null, int SessionOrderVersion = 0);
+        bool? SessionPressure = null, int SessionOrderVersion = 0, int ManifestlessOrderVersion = 0,
+        long? LastManifestlessBytes = null);
 
     private static long PlaybackSize(MeetingOutputRecord record)
     {
@@ -23,12 +26,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return 0; }
     }
 
-    internal static MeetingOutputRecord[] OrderManifestless(IEnumerable<MeetingOutputRecord> records, bool lowSpace)
-    {
-        return lowSpace
-            ? records.OrderByDescending(PlaybackSize).ThenBy(record => record.Stem, StringComparer.OrdinalIgnoreCase).ToArray()
-            : records.OrderBy(record => record.Stem, StringComparer.OrdinalIgnoreCase).ToArray();
-    }
+    internal static MeetingOutputRecord[] OrderManifestless(IEnumerable<MeetingOutputRecord> records) =>
+        records.OrderByDescending(PlaybackSize).ThenBy(record => record.Stem, StringComparer.OrdinalIgnoreCase).ToArray();
 
     internal static string[] OrderSessions(IEnumerable<string> sessions, IEnumerable<MeetingOutputRecord> records, bool lowSpace)
     {
@@ -50,13 +49,20 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         return index >= sessions.Length ? 0 : index;
     }
 
-    internal static int NextManifestless(MeetingOutputRecord[] records, string? previous, bool lowSpace)
+    internal static int NextManifestless(MeetingOutputRecord[] records, string? previous, long? previousBytes)
     {
         if (previous is null || records.Length == 0) return 0;
-        var index = lowSpace
-            ? Array.FindIndex(records, record => string.Equals(record.Stem, previous, StringComparison.OrdinalIgnoreCase)) + 1
-            : Array.FindIndex(records, record => string.Compare(record.Stem, previous, StringComparison.OrdinalIgnoreCase) > 0);
-        return index < 0 || index >= records.Length ? 0 : index;
+        var index = Array.FindIndex(records, record => string.Equals(record.Stem, previous, StringComparison.OrdinalIgnoreCase));
+        if (index >= 0) return (index + 1) % records.Length;
+        if (previousBytes is null or < 0) return 0;
+        var sizeAtCursor = previousBytes.Value;
+        index = Array.FindIndex(records, record =>
+        {
+            var size = PlaybackSize(record);
+            return size < sizeAtCursor || size == sizeAtCursor &&
+                string.Compare(record.Stem, previous, StringComparison.OrdinalIgnoreCase) > 0;
+        });
+        return index < 0 ? 0 : index;
     }
 
     internal async Task<PublishedSessionWorkCleanupResult> RunAsync(string workDir, string outputDir,
@@ -77,7 +83,9 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
             _workRoot = root;
             var cursor = ReadCursor(root);
             _lastSession = cursor is { SessionOrderVersion: SessionOrderVersion, LastSession: { } name } ? Path.Combine(root, name) : null;
-            _lastManifestlessStem = cursor?.LastManifestlessStem;
+            _lastManifestlessStem = cursor is { ManifestlessOrderVersion: ManifestlessOrderVersion, LastManifestlessBytes: >= 0 }
+                ? cursor.LastManifestlessStem : null;
+            _lastManifestlessBytes = _lastManifestlessStem is null ? null : cursor!.LastManifestlessBytes;
             _manifestlessPressure = cursor?.ManifestlessPressure;
             _sessionPressure = cursor?.SessionPressure;
         }
@@ -90,21 +98,22 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         var errors = 0;
         if (retentionConfig is not null && mayContinue())
         {
-            if (_manifestlessPressure != lowSpace) { _lastManifestlessStem = null; _manifestlessPressure = lowSpace; }
+            _manifestlessPressure = lowSpace;
             catalog = new MeetingOutputCatalogService(new ArtifactPathBuilder())
                 .ListMeetings(outputDir, retentionConfig.TranscriptOutputDir, root, cancellationToken);
             var records = OrderManifestless(catalog.Where(record => string.IsNullOrWhiteSpace(record.ManifestPath) &&
-                    (!string.IsNullOrWhiteSpace(record.AudioPath) || ManifestlessAudioRetention.HasPendingExpiry(record, retentionConfig))), lowSpace);
-            if (records.Length == 0) _lastManifestlessStem = null;
+                    (!string.IsNullOrWhiteSpace(record.AudioPath) || ManifestlessAudioRetention.HasPendingExpiry(record, retentionConfig))));
+            if (records.Length == 0) { _lastManifestlessStem = null; _lastManifestlessBytes = null; }
             else
             {
-                var next = NextManifestless(records, _lastManifestlessStem, lowSpace);
+                var next = NextManifestless(records, _lastManifestlessStem, _lastManifestlessBytes);
                 var budget = Stopwatch.StartNew();
-                for (var i = 0; i < Math.Min(lowSpace ? 64 : 8, records.Length); i++)
+                for (var i = 0; i < Math.Min(64, records.Length); i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     if (!mayContinue() || i > 0 && budget.Elapsed >= TimeSpan.FromSeconds(10)) break;
                     var record = records[(next + i) % records.Length];
+                    var playbackBytes = PlaybackSize(record);
                     try
                     {
                         checks++;
@@ -118,6 +127,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or
                         ArgumentException or FormatException or System.Text.Json.JsonException) { errors++; }
                     _lastManifestlessStem = record.Stem;
+                    _lastManifestlessBytes = playbackBytes;
                     SaveCursor(root);
                 }
             }
@@ -201,7 +211,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
             {
                 if (!TranscriptFirstRetention.IsOwnedPath(path) || !TranscriptFirstRetention.IsOwnedPath(temporary)) return;
                 File.WriteAllText(temporary, JsonSerializer.Serialize(new Cursor(
-                    _lastSession is null ? null : Path.GetFileName(_lastSession), _lastManifestlessStem, _manifestlessPressure, _sessionPressure, SessionOrderVersion)));
+                    _lastSession is null ? null : Path.GetFileName(_lastSession), _lastManifestlessStem, _manifestlessPressure, _sessionPressure,
+                    SessionOrderVersion, ManifestlessOrderVersion, _lastManifestlessBytes)));
                 File.Move(temporary, path, true);
                 return;
             }

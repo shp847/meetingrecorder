@@ -44,14 +44,15 @@ public sealed class StoragePressureCleanupCycleTests
                     null, null, null, null, null, [], false, null);
             }
             var records = new[] { Record("a", 10), Record("b", 30), Record("c", 20) };
-            var pressure = PublishedSessionCleanupCycle.OrderManifestless(records, true);
+            var pressure = PublishedSessionCleanupCycle.OrderManifestless(records);
             Assert.Equal(new[] { "b", "c", "a" }, pressure.Select(record => record.Stem));
-            Assert.Equal(1, PublishedSessionCleanupCycle.NextManifestless(pressure, "b", true));
-            Assert.Equal(0, PublishedSessionCleanupCycle.NextManifestless(pressure, "a", true));
-            Assert.Equal(0, PublishedSessionCleanupCycle.NextManifestless(pressure, "missing", true));
-            var normal = PublishedSessionCleanupCycle.OrderManifestless(records, false);
-            Assert.Equal(new[] { "a", "b", "c" }, normal.Select(record => record.Stem));
-            Assert.Equal(1, PublishedSessionCleanupCycle.NextManifestless(normal, "a", false));
+            Assert.Equal(1, PublishedSessionCleanupCycle.NextManifestless(pressure, "b", 30));
+            Assert.Equal(0, PublishedSessionCleanupCycle.NextManifestless(pressure, "a", 10));
+            Assert.Equal(0, PublishedSessionCleanupCycle.NextManifestless(pressure, "missing", null));
+            var remaining = pressure.Where(record => record.Stem != "c").ToArray();
+            Assert.Equal(1, PublishedSessionCleanupCycle.NextManifestless(remaining, "c", 20));
+            var tied = PublishedSessionCleanupCycle.OrderManifestless([Record("a-tie", 30), records[1], Record("d", 30), records[2]]);
+            Assert.Equal(1, PublishedSessionCleanupCycle.NextManifestless(tied.Where(record => record.Stem != "b").ToArray(), "b", 30));
             var sessions = new[] { Path.Combine(root, "one"), Path.Combine(root, "two"), Path.Combine(root, "three") };
             var linked = records.Select((record, index) => record with { ManifestPath = Path.Combine(sessions[index], "manifest.json") }).ToArray();
             Assert.Equal(new[] { sessions[1], sessions[2], sessions[0] }, PublishedSessionCleanupCycle.OrderSessions(sessions, linked, true));
