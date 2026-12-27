@@ -3588,6 +3588,7 @@ public partial class MainWindow : Window
                 MayContinue, preparation.Token, retentionConfig: config, terminalFailure: meeting => terminal.Contains(meeting.SessionId)), preparation.Token);
             if (result.SessionsPruned > 0)
                 _logger.Log($"Published work cleanup revisited {result.SessionsPruned} session(s), reclaiming {result.BytesReclaimed} bytes.");
+            _logger.Log($"Audio retention checked {result.RetentionChecks} item(s); {result.RetentionCandidates} reached the cloud decision; {result.RetentionErrors} encountered an error.");
             if (result.UnpinRequests > 0 || result.CloudDeletionRequests > 0)
                 _logger.Log($"Audio retention requested local eviction for {result.UnpinRequests} file(s) and cloud deletion for {result.CloudDeletionRequests} file(s). OneDrive processes these changes asynchronously; cloud deletion is not confirmed by this request.");
         }

@@ -174,6 +174,7 @@ internal static class ManifestlessAudioRetention
             await SaveAsync(statePath, state with { ExpiryStarted = false, ExpiredAtUtc = now }, CancellationToken.None);
         return PublishedSessionWorkCleanupResult.Empty with
         {
+            RetentionCandidates = 1,
             UnpinRequests = expire ? 0 : changed,
             CloudDeletionRequests = expire ? changed : 0,
         };

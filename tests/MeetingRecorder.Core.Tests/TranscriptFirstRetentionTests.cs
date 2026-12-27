@@ -54,11 +54,12 @@ public sealed class TranscriptFirstRetentionTests
                 return Task.FromResult(1);
             }
             long Free(string _) => lowSpace ? 0 : 30L * 1024 * 1024 * 1024;
+            PublishedSessionWorkCleanupResult result;
             if (manifestless)
             {
                 var meeting = new MeetingOutputRecord(stem, "Old meeting", started, MeetingPlatform.Manual,
                     TimeSpan.FromHours(1), audio, markdown, json, ready, null, null, [], false, null);
-                await ManifestlessAudioRetention.RunAsync(meeting, config, () => true, CancellationToken.None,
+                result = await ManifestlessAudioRetention.RunAsync(meeting, config, () => true, CancellationToken.None,
                     _ => true, Apply, Free);
             }
             else
@@ -67,11 +68,12 @@ public sealed class TranscriptFirstRetentionTests
                 var path = Path.Combine(session, "manifest.json");
                 await store.SaveAsync(manifest, path);
                 if (held) await File.WriteAllTextAsync(Path.Combine(session, "keep-audio"), "");
-                await TranscriptFirstRetention.RunAsync(store, path, config, () => true, _ => false, CancellationToken.None,
+                result = await TranscriptFirstRetention.RunAsync(store, path, config, () => true, _ => false, CancellationToken.None,
                     Free, _ => true, Apply);
                 Assert.Null((await store.LoadAsync(path)).PlaybackAudioExpiryStartedAtUtc);
             }
             Assert.Equal(expected ? 1 : 0, requested);
+            Assert.Equal(expected ? 1 : 0, result.RetentionCandidates);
             Assert.True(File.Exists(audio));
             Assert.True(File.Exists(markdown));
         }

@@ -74,6 +74,9 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         IReadOnlyList<MeetingOutputRecord> catalog = [];
         var manifestlessUnpin = 0;
         var manifestlessExpired = 0;
+        var checks = 0;
+        var candidates = 0;
+        var errors = 0;
         if (retentionConfig is not null && mayContinue())
         {
             if (_manifestlessPressure != lowSpace) { _lastManifestlessStem = null; _manifestlessPressure = lowSpace; }
@@ -93,13 +96,15 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     var record = records[(next + i) % records.Length];
                     try
                     {
+                        checks++;
                         var result = await ManifestlessAudioRetention.RunAsync(record, retentionConfig, mayContinue, cancellationToken);
                         manifestlessUnpin += result.UnpinRequests;
                         manifestlessExpired += result.CloudDeletionRequests;
+                        candidates += result.RetentionCandidates;
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or
-                        ArgumentException or FormatException or System.Text.Json.JsonException) { }
+                        ArgumentException or FormatException or System.Text.Json.JsonException) { errors++; }
                     _lastManifestlessStem = record.Stem;
                     SaveCursor(root);
                 }
@@ -107,7 +112,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         }
         if (_sessionPressure != lowSpace) { _lastSession = null; _sessionPressure = lowSpace; }
         sessions = OrderSessions(sessions, catalog, lowSpace);
-        if (sessions.Length == 0) { _lastSession = null; return new(0, 0) { UnpinRequests = manifestlessUnpin, CloudDeletionRequests = manifestlessExpired }; }
+        if (sessions.Length == 0) { _lastSession = null; return new(0, 0) { UnpinRequests = manifestlessUnpin, CloudDeletionRequests = manifestlessExpired, RetentionChecks = checks, RetentionCandidates = candidates, RetentionErrors = errors }; }
         var start = _lastSession is null ? 0 : lowSpace
             ? Array.FindIndex(sessions, path => string.Equals(path, _lastSession, StringComparison.OrdinalIgnoreCase)) + 1
             : Array.FindIndex(sessions, path => string.Compare(path, _lastSession, StringComparison.OrdinalIgnoreCase) > 0);
@@ -128,12 +133,14 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     var manifestPath = Path.Combine(session, "manifest.json");
                     if (retentionConfig is not null)
                     {
+                        checks++;
                         var retained = await TranscriptFirstRetention.RunAsync(store, manifestPath, retentionConfig, mayContinue,
                             terminalFailure ?? (_ => false), cancellationToken);
                         pruned += retained.SessionsPruned;
                         bytes += retained.BytesReclaimed;
                         unpin += retained.UnpinRequests;
                         expired += retained.CloudDeletionRequests;
+                        candidates += retained.RetentionCandidates;
                     }
                     var result = await PublishedSessionWorkCleanupService.PrunePublishedSessionWhenIdleAsync(store,
                         manifestPath, outputDir, mayContinue, cancellationToken);
@@ -144,11 +151,11 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
             catch (OperationCanceledException) { throw; }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException or
                 ArgumentException or FormatException or System.Text.Json.JsonException)
-            { /* Try another session; this one will be revisited on the next rotation. */ }
+            { errors++; /* Try another session; this one will be revisited on the next rotation. */ }
             _lastSession = session;
             SaveCursor(root);
         }
-        return new(pruned, bytes) { UnpinRequests = unpin, CloudDeletionRequests = expired };
+        return new(pruned, bytes) { UnpinRequests = unpin, CloudDeletionRequests = expired, RetentionChecks = checks, RetentionCandidates = candidates, RetentionErrors = errors };
     }
 
     private static string CursorPath(string root) => Path.Combine(root, ".published-cleanup-cursor.json");

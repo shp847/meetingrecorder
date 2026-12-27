@@ -56,8 +56,11 @@ public sealed class StoragePressureCleanupCycleTests
 
             var store = new SessionManifestStore(new ArtifactPathBuilder());
             var config = new AppConfig { WorkDir = work, AudioOutputDir = output, TranscriptOutputDir = transcripts };
-            await new PublishedSessionCleanupCycle(store).RunAsync(work, output, () => true, CancellationToken.None,
+            var result = await new PublishedSessionCleanupCycle(store).RunAsync(work, output, () => true, CancellationToken.None,
                 retentionConfig: config, availableFreeBytes: _ => freeBytes);
+
+            Assert.Equal(freeBytes == 0 ? 32 : 16, result.RetentionChecks);
+            Assert.Equal(0, result.RetentionCandidates);
 
             using var cursor = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(
                 Path.Combine(work, ".published-cleanup-cursor.json")));

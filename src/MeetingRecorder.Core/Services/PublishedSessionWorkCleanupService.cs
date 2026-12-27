@@ -501,5 +501,8 @@ internal sealed record PublishedSessionWorkCleanupResult(int SessionsPruned, lon
 {
     public int UnpinRequests { get; init; }
     public int CloudDeletionRequests { get; init; }
+    public int RetentionCandidates { get; init; }
+    public int RetentionChecks { get; init; }
+    public int RetentionErrors { get; init; }
     public static PublishedSessionWorkCleanupResult Empty { get; } = new(0, 0);
 }

@@ -196,7 +196,7 @@ internal static class TranscriptFirstRetention
             var current = await store.LoadAsync(manifestPath, CancellationToken.None);
             await store.SaveAsync(current with { PlaybackAudioExpiredAtUtc = now, PlaybackAudioExpiryStartedAtUtc = null }, manifestPath, CancellationToken.None);
         }
-        return result with { UnpinRequests = expire ? 0 : changed, CloudDeletionRequests = expire ? changed : 0 };
+        return result with { RetentionCandidates = 1, UnpinRequests = expire ? 0 : changed, CloudDeletionRequests = expire ? changed : 0 };
     }
 
     internal static async Task<bool> HasVerifiedTranscriptAsync(string markdown, string json, string ready, string sessionId,
