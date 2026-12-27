@@ -5,6 +5,9 @@ namespace MeetingRecorder.App.Services;
 /// <summary>Defers optional automatic cleanup while the work drive needs room for retention and capture.</summary>
 internal static class AutomaticCleanupDiskSpacePolicy
 {
+    internal static TimeSpan MaintenanceCadence(string? workDirectory, Func<string, long>? availableBytes = null) =>
+        ShouldPause(workDirectory, availableBytes) ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(5);
+
     internal static bool ShouldPause(string? workDirectory, Func<string, long>? availableBytes = null)
     {
         if (string.IsNullOrWhiteSpace(workDirectory)) return true;

@@ -21,4 +21,12 @@ public sealed class AutomaticCleanupDiskSpacePolicyTests
         Assert.True(AutomaticCleanupDiskSpacePolicy.ShouldPause(null));
         Assert.True(AutomaticCleanupDiskSpacePolicy.ShouldPause(Path.GetTempPath(), _ => throw new IOException()));
     }
+
+    [Fact]
+    public void PressureRunsMaintenanceMoreOftenUntilTheReserveIsRestored()
+    {
+        var work = Path.GetTempPath();
+        Assert.Equal(TimeSpan.FromMinutes(1), AutomaticCleanupDiskSpacePolicy.MaintenanceCadence(work, _ => 0));
+        Assert.Equal(TimeSpan.FromMinutes(5), AutomaticCleanupDiskSpacePolicy.MaintenanceCadence(work, _ => long.MaxValue));
+    }
 }

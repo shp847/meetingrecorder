@@ -3349,8 +3349,9 @@ public partial class MainWindow : Window
 
         UpdateUpdateActionButtons();
         TryScheduleMeetingCleanupAutomaticBatchRefill(DateTimeOffset.UtcNow);
+        var cleanupCadence = AutomaticCleanupDiskSpacePolicy.MaintenanceCadence(_liveConfig.Current.WorkDir, CleanupAvailableBytesForTesting);
         if (!_lastMeetingCleanupSchedulerRefreshUtc.HasValue ||
-            DateTimeOffset.UtcNow - _lastMeetingCleanupSchedulerRefreshUtc.Value >= TimeSpan.FromMinutes(5))
+            DateTimeOffset.UtcNow - _lastMeetingCleanupSchedulerRefreshUtc.Value >= cleanupCadence)
         {
             _lastMeetingCleanupSchedulerRefreshUtc = DateTimeOffset.UtcNow;
             if (!_recordingCoordinator.IsRecording &&
@@ -3528,6 +3529,7 @@ public partial class MainWindow : Window
     private async Task TryRunCloudRecoveryCycleAsync()
     {
         if (_cloudRecoveryInProgress || IsAutomaticCleanupSchedulerBlocked() || _recordingCoordinator.IsRecording ||
+            AutomaticCleanupDiskSpacePolicy.ShouldPause(_liveConfig.Current.WorkDir, CleanupAvailableBytesForTesting) ||
             _processingQueue.GetStatusSnapshot().RunState != ProcessingQueueRunState.Idle || !CloudRecoveryEnvironment.IsConfirmedUnmetered()) return;
         _cloudRecoveryInProgress = true;
         var staged = false;
@@ -3538,7 +3540,8 @@ public partial class MainWindow : Window
             var config = _liveConfig.Current;
             var records = await Task.Run(() => _meetingOutputCatalogService.ListMeetings(
                 config.AudioOutputDir, config.TranscriptOutputDir, config.WorkDir, preparation.Token), preparation.Token);
-            if (_recordingCoordinator.IsRecording || _processingQueue.GetStatusSnapshot().RunState != ProcessingQueueRunState.Idle) return;
+            if (_recordingCoordinator.IsRecording || AutomaticCleanupDiskSpacePolicy.ShouldPause(config.WorkDir, CleanupAvailableBytesForTesting) ||
+                _processingQueue.GetStatusSnapshot().RunState != ProcessingQueueRunState.Idle) return;
             staged = await Task.Run(() => new CloudRecoveryCycle(_manifestStore, new CloudRecoveryCopyCache())
                 .RunAsync(records, config.WorkDir, preparation.Token, MeetingCleanupExecutionService.GetArchiveRoot(config.AudioOutputDir),
                     config.AudioOutputDir, config.TranscriptOutputDir), preparation.Token);
@@ -3749,6 +3752,7 @@ public partial class MainWindow : Window
     private async Task TryResumeStagedPartialRecoveryAsync()
     {
         if (_partialRecoveryResumeInProgress || IsAutomaticCleanupSchedulerBlocked() || _recordingCoordinator.IsRecording ||
+            AutomaticCleanupDiskSpacePolicy.ShouldPause(_liveConfig.Current.WorkDir, CleanupAvailableBytesForTesting) ||
             _processingQueue.GetStatusSnapshot().RunState != ProcessingQueueRunState.Idle) return;
         _partialRecoveryResumeInProgress = true;
         using var preparation = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
@@ -3771,7 +3775,7 @@ public partial class MainWindow : Window
                 var stem = _pathBuilder.BuildFileStem(manifest.Platform, manifest.StartedAtUtc, title);
                 var canResume = await PartialAudioRecoveryProcessor.CanResumeAsync(manifest, path, stem, config, preparation.Token) ||
                     await ProtectedPublicationTransaction.CanResumeAsync(manifest, path, stem, config, preparation.Token);
-                if (!canResume ||
+                if (!canResume || AutomaticCleanupDiskSpacePolicy.ShouldPause(config.WorkDir, CleanupAvailableBytesForTesting) ||
                     _recordingCoordinator.IsRecording || _processingQueue.GetStatusSnapshot().RunState != ProcessingQueueRunState.Idle ||
                     !_meetingCleanupWorkLedgerService.TryReserveStagedPartialRecovery(entry.Fingerprint, entry.UpdatedAtUtc, DateTimeOffset.UtcNow)) continue;
                 var queued = manifest with { State = SessionState.Queued, ErrorSummary = null,
