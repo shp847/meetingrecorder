@@ -35,7 +35,7 @@ internal static class OneDriveAudioRetention
                     (uint)FileShare.Read, IntPtr.Zero, 3, OpenReparsePoint, IntPtr.Zero);
                 handles.Add(handle);
                 if (handle.IsInvalid) { report?.Invoke($"open-error-{Marshal.GetLastWin32Error()}"); return 0; }
-                if (!IsSynced(handle, out var attributes)) { report?.Invoke("not-synced"); return 0; }
+                if (!IsSynced(handle, out var attributes, report)) { report?.Invoke("not-synced"); return 0; }
                 if ((attributes & Pinned) != 0) { report?.Invoke("pinned"); return 0; }
             }
 
@@ -50,7 +50,7 @@ internal static class OneDriveAudioRetention
             foreach (var handle in handles)
             {
                 checkAdmission();
-                if (!IsSynced(handle, out var attributes) || (attributes & Pinned) != 0) { report?.Invoke("changed-before-request"); break; }
+                if (!IsSynced(handle, out var attributes, report) || (attributes & Pinned) != 0) { report?.Invoke("changed-before-request"); break; }
                 if (delete)
                 {
                     byte disposition = 1;
@@ -115,14 +115,19 @@ internal static class OneDriveAudioRetention
         return true;
     }
 
-    private static bool IsSynced(SafeFileHandle handle, out uint attributes)
+    private static bool IsSynced(SafeFileHandle handle, out uint attributes, Action<string>? report = null)
     {
         attributes = 0;
         if (!GetFileInformationByHandleEx(handle, 9, out var info, 8))
+        {
+            report?.Invoke($"metadata-error-{Marshal.GetLastWin32Error()}");
             return false;
+        }
         attributes = info.Attributes;
         var state = CfGetPlaceholderStateFromAttributeTag(info.Attributes, info.ReparseTag);
-        return state != uint.MaxValue && (state & (Placeholder | InSync)) == (Placeholder | InSync);
+        var synced = state != uint.MaxValue && (state & (Placeholder | InSync)) == (Placeholder | InSync);
+        if (!synced) report?.Invoke($"placeholder-state-0x{state:X8}");
+        return synced;
     }
 
     [StructLayout(LayoutKind.Sequential)]
