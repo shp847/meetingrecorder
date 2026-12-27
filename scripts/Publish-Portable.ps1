@@ -510,4 +510,11 @@ $releaseSourceMetadata |
     ConvertTo-Json -Depth 4 |
     Set-Content -Path (Join-Path $finalPath "release-source.json") -Encoding UTF8
 
+try {
+    & (Join-Path $PSScriptRoot "Clear-VerifiedPublishIntermediates.ps1") -OutputRoot $outputPath
+}
+catch {
+    Write-Warning "Publish intermediates were retained because verification or cleanup failed: $($_.Exception.Message)"
+}
+
 Write-Host "Portable publish assembled at $finalPath"
