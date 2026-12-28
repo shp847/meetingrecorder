@@ -7,6 +7,75 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class StoragePressureCleanupCycleTests
 {
     [Fact]
+    public void PressureRestartIsRateLimitedAndDoesNotTrustFutureTimestamps()
+    {
+        var now = DateTimeOffset.UtcNow;
+        Assert.True(PublishedSessionCleanupCycle.ShouldRestartForPressure(false, true, null, now));
+        Assert.True(PublishedSessionCleanupCycle.ShouldRestartForPressure(false, true, now.AddDays(-1), now));
+        Assert.False(PublishedSessionCleanupCycle.ShouldRestartForPressure(false, true, now.AddHours(-23), now));
+        Assert.False(PublishedSessionCleanupCycle.ShouldRestartForPressure(false, true, now.AddHours(1), now));
+        Assert.False(PublishedSessionCleanupCycle.ShouldRestartForPressure(true, true, null, now));
+        Assert.False(PublishedSessionCleanupCycle.ShouldRestartForPressure(false, false, null, now));
+    }
+
+    [Fact]
+    public async Task NewPressureRevisitsHighPrioritySessionsAndThenContinuesRotation()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        using var app = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
+        try
+        {
+            var work = Path.Combine(root, "work");
+            var audio = Path.Combine(root, "audio");
+            var transcripts = Path.Combine(root, "transcripts");
+            Directory.CreateDirectory(audio);
+            Directory.CreateDirectory(transcripts);
+            for (var i = 0; i < 200; i++) Directory.CreateDirectory(Path.Combine(work, $"session-{i:000}"));
+            var cursorPath = Path.Combine(work, ".published-cleanup-cursor.json");
+            await File.WriteAllTextAsync(cursorPath, "{\"LastSession\":\"session-150\",\"LastSessionPartial\":false,\"LastSessionBytes\":0,\"SessionPressure\":false,\"SessionOrderVersion\":3}");
+            var config = new AppConfig { WorkDir = work, AudioOutputDir = audio, TranscriptOutputDir = transcripts };
+            var store = new SessionManifestStore(new ArtifactPathBuilder());
+            await new PublishedSessionCleanupCycle(store).RunAsync(work, audio, () => true, default,
+                maximumSessions: 15, retentionConfig: config, availableFreeBytes: _ => 40L * 1024 * 1024 * 1024);
+            using (var cursor = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(cursorPath)))
+                Assert.Equal("session-014", cursor.RootElement.GetProperty("LastSession").GetString());
+            await new PublishedSessionCleanupCycle(store).RunAsync(work, audio, () => true, default,
+                maximumSessions: 15, retentionConfig: config, availableFreeBytes: _ => 40L * 1024 * 1024 * 1024);
+            using var next = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(cursorPath));
+            Assert.Equal("session-029", next.RootElement.GetProperty("LastSession").GetString());
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task RepeatedPressureDoesNotRestartTheSameRotationWithinADay()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        using var app = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
+        try
+        {
+            var work = Path.Combine(root, "work");
+            var audio = Path.Combine(root, "audio");
+            var transcripts = Path.Combine(root, "transcripts");
+            Directory.CreateDirectory(audio);
+            Directory.CreateDirectory(transcripts);
+            for (var i = 0; i < 100; i++) Directory.CreateDirectory(Path.Combine(work, $"session-{i:000}"));
+            var cursorPath = Path.Combine(work, ".published-cleanup-cursor.json");
+            await File.WriteAllTextAsync(cursorPath, "{\"LastSession\":\"session-060\",\"LastSessionPartial\":false,\"LastSessionBytes\":0,\"SessionPressure\":false,\"SessionOrderVersion\":4}");
+            var config = new AppConfig { WorkDir = work, AudioOutputDir = audio, TranscriptOutputDir = transcripts };
+            var store = new SessionManifestStore(new ArtifactPathBuilder());
+            async Task Run(long free) => await new PublishedSessionCleanupCycle(store).RunAsync(work, audio, () => true,
+                default, maximumSessions: 15, retentionConfig: config, availableFreeBytes: _ => free);
+            await Run(40L * 1024 * 1024 * 1024);
+            await Run(48L * 1024 * 1024 * 1024);
+            await Run(40L * 1024 * 1024 * 1024);
+            using var cursor = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(cursorPath));
+            Assert.Equal("session-044", cursor.RootElement.GetProperty("LastSession").GetString());
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public void PlaybackRotationPrioritizesLocalFilesOverLargerCloudOnlyPlaceholders()
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
@@ -98,7 +167,7 @@ public sealed class StoragePressureCleanupCycleTests
                 availableFreeBytes: _ => 30L * 1024 * 1024 * 1024);
             using var cursor = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(cursorPath));
             Assert.Equal("session-031", cursor.RootElement.GetProperty("LastSession").GetString());
-            Assert.Equal(3, cursor.RootElement.GetProperty("SessionOrderVersion").GetInt32());
+            Assert.Equal(4, cursor.RootElement.GetProperty("SessionOrderVersion").GetInt32());
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
     }

@@ -16,16 +16,25 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
     private long? _lastManifestlessBytes;
     private bool? _manifestlessPressure;
     private bool? _sessionPressure;
+    private DateTimeOffset? _lastPressureRestartUtc;
     private string? _lastImportedSession;
     private long? _lastImportedBytes;
     private readonly Dictionary<string, string> _lastPartOwner = new(StringComparer.OrdinalIgnoreCase);
-    private const int SessionOrderVersion = 3;
+    private const int SessionOrderVersion = 4;
     private const int ManifestlessOrderVersion = 2;
     private const int ImportedOrderVersion = 1;
     private sealed record Cursor(string? LastSession, string? LastManifestlessStem, bool? ManifestlessPressure = null,
         bool? SessionPressure = null, int SessionOrderVersion = 0, int ManifestlessOrderVersion = 0,
         long? LastManifestlessBytes = null, bool? LastSessionPartial = null, long? LastSessionBytes = null,
-        int ImportedOrderVersion = 0, string? LastImportedSession = null, long? LastImportedBytes = null);
+        int ImportedOrderVersion = 0, string? LastImportedSession = null, long? LastImportedBytes = null,
+        DateTimeOffset? LastPressureRestartUtc = null);
+
+    // A rising pressure signal gets one priority restart per day at most, so
+    // fluctuations near the threshold cannot repeatedly starve the rotation.
+    internal static bool ShouldRestartForPressure(bool? wasPressure, bool isPressure,
+        DateTimeOffset? lastRestart, DateTimeOffset now) =>
+        wasPressure == false && isPressure &&
+        (lastRestart is null || lastRestart <= now && now - lastRestart >= TimeSpan.FromDays(1));
 
     internal sealed record ImportedOrder(string Path, long Bytes);
 
@@ -157,9 +166,26 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
             _lastManifestlessBytes = _lastManifestlessStem is null ? null : cursor!.LastManifestlessBytes;
             _manifestlessPressure = cursor?.ManifestlessPressure;
             _sessionPressure = cursor?.SessionPressure;
+            _lastPressureRestartUtc = cursor?.LastPressureRestartUtc;
             _lastImportedSession = cursor is { ImportedOrderVersion: ImportedOrderVersion, LastImportedSession: { } imported,
                 LastImportedBytes: >= 0 } ? Path.Combine(root, imported) : null;
             _lastImportedBytes = _lastImportedSession is null ? null : cursor!.LastImportedBytes;
+            if (lowSpace && cursor is not null && cursor.SessionOrderVersion != SessionOrderVersion)
+            {
+                _lastManifestlessStem = null;
+                _lastManifestlessBytes = null;
+                _lastPressureRestartUtc = DateTimeOffset.UtcNow;
+            }
+        }
+        var now = DateTimeOffset.UtcNow;
+        if (ShouldRestartForPressure(_sessionPressure, lowSpace, _lastPressureRestartUtc, now))
+        {
+            _lastSession = null;
+            _lastSessionPartial = null;
+            _lastSessionBytes = null;
+            _lastManifestlessStem = null;
+            _lastManifestlessBytes = null;
+            _lastPressureRestartUtc = now;
         }
         var sessions = Directory.EnumerateDirectories(root).ToArray();
         IReadOnlyList<MeetingOutputRecord> catalog = [];
@@ -389,7 +415,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                 File.WriteAllText(temporary, JsonSerializer.Serialize(new Cursor(
                     _lastSession is null ? null : Path.GetFileName(_lastSession), _lastManifestlessStem, _manifestlessPressure, _sessionPressure,
                     SessionOrderVersion, ManifestlessOrderVersion, _lastManifestlessBytes, _lastSessionPartial, _lastSessionBytes,
-                    ImportedOrderVersion, _lastImportedSession is null ? null : Path.GetFileName(_lastImportedSession), _lastImportedBytes)));
+                    ImportedOrderVersion, _lastImportedSession is null ? null : Path.GetFileName(_lastImportedSession), _lastImportedBytes,
+                    _lastPressureRestartUtc)));
                 File.Move(temporary, path, true);
                 return;
             }
