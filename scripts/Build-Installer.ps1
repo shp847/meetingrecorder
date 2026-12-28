@@ -228,7 +228,7 @@ function Reset-PackageOutputDirectory {
     )
 
     New-Item -ItemType Directory -Force -Path $DirectoryPath | Out-Null
-    Get-ChildItem -Path $DirectoryPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
+    Get-ChildItem -LiteralPath $DirectoryPath -Force -ErrorAction SilentlyContinue | ForEach-Object {
         if (-not $_.PSIsContainer -and (Test-PreservedReleaseAsset -FileInfo $_)) {
             return
         }
@@ -256,6 +256,95 @@ function Test-PreservedReleaseAsset {
 
     $diarizationExtensions = @(".zip", ".exe", ".onnx", ".json", ".yaml", ".yml")
     return $FileInfo.Name -match "diarization" -and $diarizationExtensions -contains $FileInfo.Extension.ToLowerInvariant()
+}
+
+# Package cleanup is destructive. Reject recovery/source paths, redirected
+# ancestors and unrecognized package files before touching either output root.
+function Assert-InstallerOutputSafety {
+    param([string]$PackagePath, [string]$PublishPath, [string]$RepositoryRoot)
+
+    function Test-Overlap([string]$Left, [string]$Right) {
+        $leftPath = [IO.Path]::GetFullPath($Left).TrimEnd('\')
+        $rightPath = [IO.Path]::GetFullPath($Right).TrimEnd('\')
+        return $leftPath -ieq $rightPath -or
+            $leftPath.StartsWith($rightPath + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            $rightPath.StartsWith($leftPath + '\', [StringComparison]::OrdinalIgnoreCase)
+    }
+
+    function Assert-NoRedirectedAncestor([string]$Path) {
+        $current = [IO.Path]::GetFullPath($Path)
+        while (-not [string]::IsNullOrWhiteSpace($current)) {
+            if (Test-Path -LiteralPath $current) {
+                $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+                if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                    throw 'Installer output cannot use redirected paths.'
+                }
+            }
+            $parent = [IO.Path]::GetDirectoryName($current)
+            if ([string]::IsNullOrWhiteSpace($parent) -or $parent -eq $current) { break }
+            $current = $parent
+        }
+    }
+
+    $repo = [IO.Path]::GetFullPath($RepositoryRoot).TrimEnd('\')
+    $artifactRoot = Join-Path $repo '.artifacts'
+    if (Test-Overlap $PackagePath $PublishPath) { throw 'Installer and publish output roots must not overlap.' }
+    foreach ($output in @($PackagePath, $PublishPath)) {
+        $full = [IO.Path]::GetFullPath($output).TrimEnd('\')
+        if ($full.IndexOfAny([char[]]@('[', ']', '*', '?')) -ge 0) {
+            throw 'Installer output paths cannot contain wildcard characters.'
+        }
+        $components = $full.Split([char[]]@('\', '/'), [StringSplitOptions]::RemoveEmptyEntries)
+        if (@($components | Where-Object { $_ -in @('.local-recovery', '.git', '.codex', '.agents') }).Count -gt 0) {
+            throw 'Installer output is inside protected recovery or repository metadata.'
+        }
+        if ($full -ieq $artifactRoot -or $repo.StartsWith($full + '\', [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Installer output must not contain the repository or its entire artifact directory.'
+        }
+        foreach ($protected in @('.local-recovery', '.git', '.codex', '.agents', 'src', 'tests', 'docs', 'scripts', 'assets')) {
+            if (Test-Overlap $full (Join-Path $repo $protected)) { throw 'Installer output overlaps protected repository content.' }
+        }
+        Assert-NoRedirectedAncestor $full
+    }
+
+    if (-not (Test-Path -LiteralPath $PackagePath)) { return }
+    $package = Get-Item -LiteralPath $PackagePath -Force -ErrorAction Stop
+    if (-not $package.PSIsContainer) { throw 'Installer package output is not a directory.' }
+    $knownDirectories = @('staging', 'msi-temp', 'msi-build', 'msi-staging')
+    $knownMsiBuildFiles = @(
+        'AppPlatform.Abstractions.deps.json', 'AppPlatform.Abstractions.dll', 'AppPlatform.Abstractions.pdb',
+        'AppPlatform.Configuration.deps.json', 'AppPlatform.Configuration.dll', 'AppPlatform.Configuration.pdb',
+        'AppPlatform.Deployment.Wix.deps.json', 'AppPlatform.Deployment.Wix.dll', 'AppPlatform.Deployment.Wix.pdb',
+        'MeetingRecorder.Core.deps.json', 'MeetingRecorder.Core.dll', 'MeetingRecorder.Core.pdb',
+        'MeetingRecorder.Product.deps.json', 'MeetingRecorder.Product.dll', 'MeetingRecorder.Product.pdb',
+        'MeetingRecorder.product.json', 'MeetingRecorderInstaller.msi', 'MeetingRecorderInstaller.wixpdb',
+        'PerUserInstallLayout.wxi', 'ggml-base-whisper.dll', 'ggml-cpu-whisper.dll', 'ggml-whisper.dll', 'whisper.dll')
+    $knownFiles = @((Split-Path -Leaf $zipPath), (Split-Path -Leaf $installerMsiPath),
+        (Split-Path -Leaf $bootstrapCommandPath), (Split-Path -Leaf $bootstrapScriptPath),
+        (Split-Path -Leaf $releaseSourceMetadataPath))
+    foreach ($entry in Get-ChildItem -LiteralPath $PackagePath -Force -ErrorAction Stop) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Installer package contains a redirected item.' }
+        if (-not $entry.PSIsContainer) {
+            if ($entry.Name -notin $knownFiles -and -not (Test-PreservedReleaseAsset -FileInfo $entry)) {
+                throw 'Installer package contains an unexpected file; it was kept.'
+            }
+            continue
+        }
+        if ($entry.Name -notin $knownDirectories) { throw 'Installer package contains an unexpected directory; it was kept.' }
+        $pending = [Collections.Generic.Stack[string]]::new()
+        $pending.Push($entry.FullName)
+        $visited = 0
+        while ($pending.Count -gt 0) {
+            foreach ($child in Get-ChildItem -LiteralPath $pending.Pop() -Force -ErrorAction Stop) {
+                if (++$visited -gt 100000) { throw 'Installer intermediate inventory is too large to verify.' }
+                if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Installer intermediate contains a redirected item.' }
+                if ($child.PSIsContainer) { $pending.Push($child.FullName); continue }
+                if ($entry.Name -ine 'msi-build' -or $child.Name -notin $knownMsiBuildFiles) {
+                    throw 'Installer intermediate contains possible user content; it was kept.'
+                }
+            }
+        }
+    }
 }
 
 function New-ZipAsset {
@@ -701,10 +790,11 @@ $signingConfiguration = Resolve-CodeSigningConfiguration `
     -ExplicitStorePath $CodeSigningCertificateStorePath `
     -ExplicitTimestampUrl $CodeSigningTimestampUrl
 
+Assert-InstallerOutputSafety -PackagePath $packagePath -PublishPath $publishOutputPath -RepositoryRoot $repoRoot
 Reset-PackageOutputDirectory -DirectoryPath $packagePath
-Remove-Item -Recurse -Force $msiTemp -ErrorAction SilentlyContinue
-Remove-Item -Recurse -Force $msiBuildOutputPath -ErrorAction SilentlyContinue
-Remove-Item -Recurse -Force $msiStagingPath -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $msiTemp -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $msiBuildOutputPath -Recurse -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $msiStagingPath -Recurse -Force -ErrorAction SilentlyContinue
 
 & $publishScript `
     -Configuration $Configuration `
@@ -787,8 +877,8 @@ if ($null -ne $signingConfiguration) {
 }
 
 if (-not $KeepStaging.IsPresent) {
-    Remove-Item -Recurse -Force $stagingPath -ErrorAction SilentlyContinue
-    Remove-Item -Recurse -Force $msiStagingPath -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $stagingPath -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $msiStagingPath -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-Remove-Item -Recurse -Force $msiTemp -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath $msiTemp -Recurse -Force -ErrorAction SilentlyContinue
