@@ -249,6 +249,8 @@ public sealed class TranscriptFirstRetentionTests
         {
             var wav = Path.Combine(raw, "capture.wav");
             await File.WriteAllBytesAsync(wav, new byte[128]);
+            File.SetCreationTimeUtc(wav, DateTime.UtcNow.AddDays(-100));
+            File.SetLastWriteTimeUtc(wav, DateTime.UtcNow.AddDays(-100));
             var other = Path.Combine(raw, "other.wav");
             await File.WriteAllBytesAsync(other, new byte[128]);
             var manifestPath = Path.Combine(root, "session", "manifest.json");
@@ -267,6 +269,52 @@ public sealed class TranscriptFirstRetentionTests
             Assert.True(File.Exists(other));
             var saved = await store.LoadAsync(manifestPath);
             Assert.Equal(shouldExpire, saved.FailedAudioExpiredAtUtc is not null);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedAudioChangedAfterReviewStartedIsPreserved(bool backdateLastWrite)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        var raw = Path.Combine(root, "session", "raw");
+        Directory.CreateDirectory(raw);
+        try
+        {
+            var wav = Path.Combine(raw, "capture.wav");
+            await File.WriteAllBytesAsync(wav, [1, 2, 3]);
+            if (backdateLastWrite) File.SetLastWriteTimeUtc(wav, DateTime.UtcNow.AddDays(-100));
+            else File.SetCreationTimeUtc(wav, DateTime.UtcNow.AddDays(-100));
+            var oldChunk = Path.Combine(raw, "earlier.wav");
+            await File.WriteAllBytesAsync(oldChunk, [4, 5, 6]);
+            File.SetCreationTimeUtc(oldChunk, DateTime.UtcNow.AddDays(-100));
+            File.SetLastWriteTimeUtc(oldChunk, DateTime.UtcNow.AddDays(-100));
+            var failedAt = DateTimeOffset.UtcNow.AddDays(-61);
+            var manifestPath = Path.Combine(root, "session", "manifest.json");
+            var store = new SessionManifestStore(new ArtifactPathBuilder());
+            await store.SaveAsync(new MeetingSessionManifest { SessionId = "edited-failed-audio", StartedAtUtc = failedAt,
+                State = SessionState.Failed, RawChunkPaths = [oldChunk, wav],
+                TranscriptionStatus = new("transcription", StageExecutionState.Failed, failedAt, "Failed") }, manifestPath);
+            var config = new AppConfig { AudioOutputDir = Path.Combine(root, "audio"), TranscriptOutputDir = Path.Combine(root, "transcript") };
+            var result = await TranscriptFirstRetention.RunAsync(store, manifestPath, config, () => true, _ => true,
+                CancellationToken.None, availableFreeBytes: _ => 0);
+            Assert.Equal(0, result.BytesReclaimed);
+            Assert.True(File.Exists(oldChunk));
+            Assert.True(File.Exists(wav));
+            var saved = await store.LoadAsync(manifestPath);
+            Assert.Null(saved.FailedAudioExpiredAtUtc);
+            Assert.Contains(wav, saved.RawChunkPaths);
+            File.SetCreationTimeUtc(wav, DateTime.UtcNow.AddDays(-100));
+            File.SetLastWriteTimeUtc(wav, DateTime.UtcNow.AddDays(-100));
+            using (var editor = new FileStream(wav, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                await Assert.ThrowsAsync<IOException>(() => TranscriptFirstRetention.RunAsync(store, manifestPath, config,
+                    () => true, _ => true, CancellationToken.None, availableFreeBytes: _ => 0));
+                Assert.True(File.Exists(oldChunk));
+                Assert.True(File.Exists(wav));
+            }
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -304,7 +352,12 @@ public sealed class TranscriptFirstRetentionTests
         try
         {
             var chunks = Enumerable.Range(0, 260).Select(i => Path.Combine(raw, $"chunk-{i:0000}.wav")).ToArray();
-            foreach (var chunk in chunks) await File.WriteAllBytesAsync(chunk, [1, 2, 3]);
+            foreach (var chunk in chunks)
+            {
+                await File.WriteAllBytesAsync(chunk, [1, 2, 3]);
+                File.SetCreationTimeUtc(chunk, DateTime.UtcNow.AddDays(-100));
+                File.SetLastWriteTimeUtc(chunk, DateTime.UtcNow.AddDays(-100));
+            }
             var unrelated = Path.Combine(raw, "unowned.wav");
             await File.WriteAllBytesAsync(unrelated, [4, 5]);
             var store = new SessionManifestStore(new ArtifactPathBuilder());
@@ -385,6 +438,15 @@ public sealed class TranscriptFirstRetentionTests
             Assert.True(File.Exists(capture));
             Assert.True(File.Exists(workAudio));
             await store.SaveAsync(unprotected, manifestPath);
+            var originalChunk = await File.ReadAllBytesAsync(capture);
+            var changedChunk = (byte[])originalChunk.Clone();
+            changedChunk[^1] ^= 1;
+            await File.WriteAllBytesAsync(capture, changedChunk);
+            var differentChunk = await TranscriptFirstRetention.RunAsync(store, manifestPath, config, () => true, _ => false, CancellationToken.None);
+            Assert.Equal(0, differentChunk.BytesReclaimed);
+            Assert.True(File.Exists(capture));
+            Assert.True(File.Exists(workAudio));
+            await File.WriteAllBytesAsync(capture, originalChunk);
             using (var busyPlayback = new FileStream(playback, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             {
                 await Assert.ThrowsAsync<IOException>(() => TranscriptFirstRetention.RunAsync(
@@ -447,7 +509,6 @@ public sealed class TranscriptFirstRetentionTests
             var builder = new ArtifactPathBuilder();
             var stem = builder.BuildFileStem(MeetingPlatform.Manual, now, "Batched cleanup");
             var chunks = Enumerable.Range(0, 260).Select(i => Path.Combine(raw, $"chunk-{i:0000}.wav")).ToArray();
-            foreach (var chunk in chunks) await File.WriteAllBytesAsync(chunk, [1, 2, 3]);
             var merged = Path.Combine(processing, stem + ".wav");
             var playback = Path.Combine(config.AudioOutputDir, stem + ".wav");
             foreach (var path in new[] { merged, playback })
@@ -455,6 +516,7 @@ public sealed class TranscriptFirstRetentionTests
                 using var writer = new NAudio.Wave.WaveFileWriter(path, new NAudio.Wave.WaveFormat(16000, 16, 1));
                 writer.Write(new byte[128], 0, 128);
             }
+            foreach (var chunk in chunks) File.Copy(playback, chunk);
             var markdown = Path.Combine(config.TranscriptOutputDir, stem + ".md");
             await File.WriteAllTextAsync(markdown, "- Session ID: batched\n\n## Transcript");
             await File.WriteAllTextAsync(Path.Combine(sidecars, stem + ".json"), """{"SessionId":"batched","segments":[{"text":"Verified"}]}""");
@@ -663,10 +725,13 @@ public sealed class TranscriptFirstRetentionTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(true, true)]
-    public async Task SplitRecoveryWithKnownGapsKeepsAllAudio(bool hasManifest, bool manifestOmitsGap)
+    [InlineData(false, false, false, 121)]
+    [InlineData(true, false, false, 29)]
+    [InlineData(true, false, false, 30)]
+    [InlineData(true, false, false, 121)]
+    [InlineData(true, true, false, 121)]
+    [InlineData(true, false, true, 121)]
+    public async Task SplitRecoveryWithKnownGapsKeepsCloudAudioAndRequiresMatchingManifest(bool hasManifest, bool manifestOmitsGap, bool held, int ageDays)
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
         var work = Path.Combine(root, "work");
@@ -704,8 +769,9 @@ public sealed class TranscriptFirstRetentionTests
             var playback = new[] { audio, part, playlist };
             var config = new AppConfig { WorkDir = work, AudioOutputDir = audioRoot, TranscriptOutputDir = textRoot };
             var requests = 0;
+            var deletes = 0;
             Task<int> RequestCloud(IReadOnlyList<string> paths, bool delete, Action check, Func<Task>? receipt)
-            { requests++; return Task.FromResult(0); }
+            { requests++; if (delete) deletes++; return Task.FromResult(0); }
             if (hasManifest)
             {
                 var store = new SessionManifestStore(builder);
@@ -713,8 +779,9 @@ public sealed class TranscriptFirstRetentionTests
                 var savedManifest = manifestOmitsGap
                     ? manifest with { PartialAudioRecovery = manifest.PartialAudioRecovery! with { Gaps = [] } }
                     : manifest;
-                await store.SaveAsync(savedManifest with { AudioRetentionVerifiedAtUtc = now.AddDays(-121),
+                await store.SaveAsync(savedManifest with { AudioRetentionVerifiedAtUtc = now.AddDays(-ageDays),
                     AudioRetentionPlaybackVersions = ManifestlessAudioRetention.ReadVersions(playback) }, manifestPath);
+                if (held) await File.WriteAllTextAsync(Path.Combine(work, manifest.SessionId, "keep-audio"), "hold");
                 await TranscriptFirstRetention.RunAsync(store, manifestPath, config, () => true, _ => false,
                     CancellationToken.None, isOneDrive: _ => true, applyCloud: RequestCloud);
             }
@@ -726,7 +793,8 @@ public sealed class TranscriptFirstRetentionTests
                 await ManifestlessAudioRetention.RunAsync(meeting, config, () => true, CancellationToken.None, _ => true, RequestCloud);
                 Assert.False(Directory.Exists(Path.Combine(work, ".audio-retention")));
             }
-            Assert.Equal(0, requests);
+            Assert.Equal(hasManifest && !manifestOmitsGap && !held && ageDays >= 30 ? 1 : 0, requests);
+            Assert.Equal(0, deletes);
             Assert.All(playback, path => Assert.True(File.Exists(path)));
             Assert.True(File.Exists(markdown));
         }

@@ -86,7 +86,8 @@ internal static class TranscriptFirstRetention
             !File.Exists(Path.Combine(sessionRoot, "processing", "segmented-capture-transaction.json")) &&
             !File.Exists(audio) && !File.Exists(markdown) && !File.Exists(json) && !File.Exists(ready))
         {
-            return await RemoveWorkAudioAsync(store, manifest, manifestPath, stem, now, CheckAdmission, token);
+            return await RemoveWorkAudioAsync(store, manifest, manifestPath, stem, now,
+                manifest.TranscriptionStatus.UpdatedAtUtc, null, CheckAdmission, token);
         }
         if (manifest.State != SessionState.Published || string.IsNullOrWhiteSpace(manifest.SessionId) ||
             !await HasVerifiedTranscriptAsync(markdown, json, ready, manifest.SessionId, token))
@@ -103,14 +104,16 @@ internal static class TranscriptFirstRetention
             return PublishedSessionWorkCleanupResult.Empty;
 
         var playback = new List<string> { audio };
+        var incompletePlayback = false;
         if (manifest.PartialAudioRecovery is { } recovery)
         {
-            if (!recovery.IsSegmentedCapture || recovery.Gaps is not { Count: 0 } || recovery.Parts is not { Count: > 0 } || recovery.Parts.Any(part =>
+            if (!recovery.IsSegmentedCapture || recovery.Gaps is null || recovery.Parts is not { Count: > 0 } || recovery.Parts.Any(part =>
                     part is null || string.IsNullOrWhiteSpace(part.FileName) || Path.GetFileName(part.FileName) != part.FileName ||
                     !Path.GetExtension(part.FileName).Equals(".wav", StringComparison.OrdinalIgnoreCase)) ||
                 recovery.Parts.Select(part => part.FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count() != recovery.Parts.Count ||
                 recovery.Parts.Select(part => part.Index).Distinct().Count() != recovery.Parts.Count)
                 return PublishedSessionWorkCleanupResult.Empty;
+            incompletePlayback = recovery.Gaps.Count > 0;
             var directory = Path.Combine(config.AudioOutputDir, stem + " recovered portions");
             playback.AddRange(recovery.Parts.Select(part => Path.GetFullPath(Path.Combine(directory, part.FileName))));
             playback.Add(Path.GetFullPath(Path.Combine(directory, "Play recording.m3u")));
@@ -152,7 +155,7 @@ internal static class TranscriptFirstRetention
                 };
                 if (verifiedCopy)
                 {
-                    result = await RemoveWorkAudioAsync(store, manifest, manifestPath, stem, null, CheckAdmission, token);
+                    result = await RemoveWorkAudioAsync(store, manifest, manifestPath, stem, null, null, audio, CheckAdmission, token);
                     // Later batches still need this local verified copy. Do not
                     // ask OneDrive to evict it until all duplicate work is gone.
                     if (CapturePaths(manifest).Any(File.Exists) ||
@@ -166,7 +169,9 @@ internal static class TranscriptFirstRetention
             }
         }
 
-        var expire = HasExpired(verifiedAt, now, 120);
+        // Incomplete recovery may free synced local playback, but its cloud
+        // copy stays protected until outstanding source review is resolved.
+        var expire = !incompletePlayback && HasExpired(verifiedAt, now, 120);
         if (expire && await ImportedWorkSourceReference.HasActiveAsync(store, manifestPath, manifest.SessionId, config, token))
             return result;
         if (!expire && !HasExpired(verifiedAt, now, 30) &&
@@ -286,7 +291,8 @@ internal static class TranscriptFirstRetention
             .Concat(manifest.MicrophoneCaptureSegments.SelectMany(segment => segment.ChunkPaths));
 
     private static async Task<PublishedSessionWorkCleanupResult> RemoveWorkAudioAsync(SessionManifestStore store,
-        MeetingSessionManifest manifest, string manifestPath, string stem, DateTimeOffset? failedExpiry, Action checkAdmission, CancellationToken token)
+        MeetingSessionManifest manifest, string manifestPath, string stem, DateTimeOffset? failedExpiry,
+        DateTimeOffset? failedReviewStart, string? duplicatePlayback, Action checkAdmission, CancellationToken token)
     {
         var sessionRoot = Path.GetDirectoryName(manifestPath)!;
         var rawRoot = Path.Combine(sessionRoot, "raw");
@@ -297,23 +303,91 @@ internal static class TranscriptFirstRetention
         if (!string.IsNullOrWhiteSpace(manifest.MergedAudioPath) &&
             !raw.Append(merged).Contains(manifest.MergedAudioPath, StringComparer.OrdinalIgnoreCase))
             return PublishedSessionWorkCleanupResult.Empty;
-        var files = raw.Append(merged).Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var expectedPaths = raw.Append(merged).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var files = expectedPaths.Where(File.Exists).ToArray();
         if (files.Any(path => !Path.GetExtension(path).Equals(".wav", StringComparison.OrdinalIgnoreCase) ||
                 !IsOwnedPath(path) || !IsFullyLocal(File.GetAttributes(path)) ||
                 (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0))
             return PublishedSessionWorkCleanupResult.Empty;
+        if (failedExpiry is { } expiredAt)
+        {
+            if (failedReviewStart is not { } reviewStart || files.Length > 8192)
+                return PublishedSessionWorkCleanupResult.Empty;
+            return await RemoveExpiredAudioAsync(store, manifest, manifestPath, files, expectedPaths, expiredAt, reviewStart, checkAdmission, token);
+        }
         long reclaimed = 0;
         const int maximumFiles = 256;
+        string? playbackHash = null;
+        if (duplicatePlayback is not null)
+        {
+            await using var playback = new FileStream(duplicatePlayback, FileMode.Open, FileAccess.Read, FileShare.Read);
+            playbackHash = await IdleRetentionHash.ComputeAsync(playback, checkAdmission, token);
+        }
         foreach (var path in files.Take(maximumFiles))
         {
             checkAdmission();
-            var bytes = new FileInfo(path).Length;
-            File.Delete(path);
+            if (File.Exists(Path.Combine(sessionRoot, "keep-audio")) || !IsOwnedPath(path)) break;
+            using var parents = CloudProtectedDirectoryChain.Open(sessionRoot, Path.GetDirectoryName(path)!);
+            using var handle = ImportedOwnedRestage.OpenProtected(path);
+            await using var source = new FileStream(handle, FileAccess.Read);
+            if (playbackHash is not null &&
+                !string.Equals(await IdleRetentionHash.ComputeAsync(source, checkAdmission, token), playbackHash, StringComparison.Ordinal))
+                return new(1, reclaimed);
+            checkAdmission();
+            if (File.Exists(Path.Combine(sessionRoot, "keep-audio"))) break;
+            var bytes = source.Length;
+            ImportedOwnedRestage.DeleteHandle(handle);
             reclaimed += bytes;
         }
-        if (files.Length <= maximumFiles)
+        if (expectedPaths.All(path => !File.Exists(path)))
             await store.SaveAsync(manifest with { RawChunkPaths = [], MicrophoneChunkPaths = [], LoopbackCaptureSegments = [],
                 MicrophoneCaptureSegments = [], MergedAudioPath = null, FailedAudioExpiredAtUtc = failedExpiry }, manifestPath, CancellationToken.None);
+        return new(1, reclaimed);
+    }
+
+    private static async Task<PublishedSessionWorkCleanupResult> RemoveExpiredAudioAsync(SessionManifestStore store,
+        MeetingSessionManifest manifest, string manifestPath, string[] files, string[] expectedPaths, DateTimeOffset expiredAt,
+        DateTimeOffset reviewStart, Action checkAdmission, CancellationToken token)
+    {
+        var sessionRoot = Path.GetDirectoryName(manifestPath)!;
+        var directories = new List<CloudProtectedDirectoryChain>();
+        var heldFiles = new List<FileStream>();
+        long reclaimed = 0;
+        try
+        {
+            foreach (var directory in files.Select(path => Path.GetDirectoryName(path)!).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                checkAdmission();
+                directories.Add(CloudProtectedDirectoryChain.Open(sessionRoot, directory));
+            }
+            foreach (var path in files)
+            {
+                checkAdmission();
+                if (File.Exists(Path.Combine(sessionRoot, "keep-audio"))) return PublishedSessionWorkCleanupResult.Empty;
+                var handle = ImportedOwnedRestage.OpenProtected(path);
+                try { heldFiles.Add(new FileStream(handle, FileAccess.Read)); }
+                catch { handle.Dispose(); throw; }
+                if (File.GetCreationTimeUtc(handle) > reviewStart.UtcDateTime ||
+                    File.GetLastWriteTimeUtc(handle) > reviewStart.UtcDateTime)
+                    return PublishedSessionWorkCleanupResult.Empty;
+            }
+            foreach (var source in heldFiles.Take(256))
+            {
+                checkAdmission();
+                if (File.Exists(Path.Combine(sessionRoot, "keep-audio"))) break;
+                var bytes = source.Length;
+                ImportedOwnedRestage.DeleteHandle(source.SafeFileHandle);
+                reclaimed += bytes;
+            }
+        }
+        finally
+        {
+            foreach (var source in heldFiles) await source.DisposeAsync();
+            foreach (var directory in directories) directory.Dispose();
+        }
+        if (expectedPaths.All(path => !File.Exists(path)))
+            await store.SaveAsync(manifest with { RawChunkPaths = [], MicrophoneChunkPaths = [], LoopbackCaptureSegments = [],
+                MicrophoneCaptureSegments = [], MergedAudioPath = null, FailedAudioExpiredAtUtc = expiredAt }, manifestPath, CancellationToken.None);
         return new(1, reclaimed);
     }
 }

@@ -235,7 +235,7 @@ internal static class ImportedOwnedRestage
         return DateTime.FromFileTimeUtc(ticks) <= DateTime.UtcNow.AddDays(-1);
     }
 
-    private static SafeFileHandle OpenProtected(string path)
+    internal static SafeFileHandle OpenProtected(string path)
     {
         var handle = CreateFile(ToExtendedPath(path), Read | Delete | Attributes, (uint)FileShare.Read, IntPtr.Zero, 3,
             OpenReparsePoint, IntPtr.Zero);
