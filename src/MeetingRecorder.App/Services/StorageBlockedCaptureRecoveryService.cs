@@ -86,6 +86,7 @@ internal sealed class StorageBlockedCaptureRecoveryService(SessionManifestStore 
                     ProcessingOverrides = (manifest.ProcessingOverrides ?? new MeetingProcessingOverrides(null, null)) with
                     {
                         RequireNewPublishedArtifacts = true,
+                        RecoverPartialAudio = false,
                     },
                     TranscriptionStatus = new("transcription", StageExecutionState.Queued, DateTimeOffset.UtcNow,
                         "Retrying recovery in bounded audio parts.") };
@@ -116,7 +117,8 @@ internal sealed class StorageBlockedCaptureRecoveryService(SessionManifestStore 
         if (!MeetingRecoverySourceInspector.HasNoReparseAncestors(processing, sessionRoot)) return false;
         // Leave old stages in place. Empty ordinary directories contain no
         // staged transcript or audio and do not need to block a new retry.
-        foreach (var entry in Directory.EnumerateFileSystemEntries(processing, "automatic-recovery-*", SearchOption.TopDirectoryOnly))
+        foreach (var entry in new[] { "automatic-recovery-*", "partial-recovery-*" }
+            .SelectMany(pattern => Directory.EnumerateFileSystemEntries(processing, pattern, SearchOption.TopDirectoryOnly)))
         {
             var attributes = File.GetAttributes(entry);
             if ((attributes & FileAttributes.Directory) == 0 || (attributes & FileAttributes.ReparsePoint) != 0 ||
@@ -141,8 +143,10 @@ internal sealed class StorageBlockedCaptureRecoveryService(SessionManifestStore 
             CloudFileStorageOptimizer.IsLocalContentReadable(transaction) &&
             MeetingRecoverySourceInspector.HasNoReparseAncestors(transaction, root);
         var knownRiffFailure = string.Equals(manifest.ErrorSummary, "Not a WAVE file - no RIFF header", StringComparison.OrdinalIgnoreCase);
-        var protectedRiffRetry = manifest.ProcessingOverrides is { ForceTranscription: true, ProtectExistingPublishedArtifacts: true } &&
-            (knownRiffFailure || count > 0 && hasProgress);
+        var knownPartialTimingFailure = string.Equals(manifest.ErrorSummary, "A recovered transcript has invalid portion timing.", StringComparison.OrdinalIgnoreCase) &&
+            manifest.ProcessingOverrides?.RecoverPartialAudio == true;
+        var protectedKnownRetry = manifest.ProcessingOverrides is { ForceTranscription: true, ProtectExistingPublishedArtifacts: true } &&
+            (knownRiffFailure || knownPartialTimingFailure || count > 0 && hasProgress);
         if (manifest.State != SessionState.Failed || manifest.TranscriptionStatus.State != StageExecutionState.Failed ||
             count < 0 || count == int.MaxValue || failureAt == default || failureAt > now ||
             manifest.AutomaticStorageRecoveryGeneration == Guid.Empty ||
@@ -153,9 +157,10 @@ internal sealed class StorageBlockedCaptureRecoveryService(SessionManifestStore 
             manifest.ProcessingMetadata is not null || manifest.Summary is not null ||
             manifest.AutomaticModelRecoveryAttemptId is not null || manifest.AutomaticModelRecoveryRetryAfterUtc is not null ||
             manifest.TranscriptionBlockReason is not null ||
-            !protectedRiffRetry && (manifest.ProcessingOverrides?.ForceTranscription == true ||
+            !protectedKnownRetry && (manifest.ProcessingOverrides?.ForceTranscription == true ||
                 manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true) ||
-            manifest.ProcessingOverrides is { ForceSpeakerLabeling: true } or { RecoverPartialAudio: true } or
+            manifest.ProcessingOverrides?.RecoverPartialAudio == true && !knownPartialTimingFailure ||
+            manifest.ProcessingOverrides is { ForceSpeakerLabeling: true } or
                 { ReusePriorTranscriptForRecovery: true } or
                 { TranscriptionModelPath: not null } ||
             count == 0 && manifest.ProcessingOverrides?.RequireNewPublishedArtifacts == true ||
@@ -163,6 +168,7 @@ internal sealed class StorageBlockedCaptureRecoveryService(SessionManifestStore 
             !((manifest.ErrorSummary ?? "").Contains("not enough space on the disk", StringComparison.OrdinalIgnoreCase) ||
               (manifest.ErrorSummary ?? "").Contains("not enough free space to stage", StringComparison.OrdinalIgnoreCase) ||
               knownRiffFailure ||
+              knownPartialTimingFailure && protectedKnownRetry ||
               count > 0 && hasProgress)) return false;
         if (File.Exists(stage) || Directory.Exists(progress) || Directory.Exists(transaction) ||
             File.Exists(progress) && !hasProgress || File.Exists(transaction) && !hasTransaction ||

@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 using MeetingRecorder.App.Services;
 using MeetingRecorder.Core.Configuration;
 using MeetingRecorder.Core.Domain;
@@ -21,7 +22,15 @@ public sealed class StorageRecoveryCandidateTests
     [InlineData("protected-existing", "Not a WAVE file - no RIFF header", false)]
     [InlineData("protected-race", "Not a WAVE file - no RIFF header", true)]
     [InlineData("protected-resume", "Not a WAVE file - no RIFF header", true)]
-    public async Task RiffFailureRetriesOnlyWithEmptyLegacyStage(string legacyKind, string error, bool shouldQueue)
+    [InlineData("partial", "A recovered transcript has invalid portion timing.", true)]
+    [InlineData("partial-nonempty", "A recovered transcript has invalid portion timing.", false)]
+    [InlineData("partial-existing", "A recovered transcript has invalid portion timing.", false)]
+    [InlineData("partial-race", "A recovered transcript has invalid portion timing.", true)]
+    [InlineData("partial-resume", "A recovered transcript has invalid portion timing.", true)]
+    [InlineData("partial-missing", "A recovered transcript has invalid portion timing.", false)]
+    [InlineData("partial", "A different partial timing error", false)]
+    [InlineData("terminal", "Not a WAVE file - no RIFF header", true)]
+    public async Task KnownCaptureFailureRetriesOnlyWithSafeLegacyStages(string legacyKind, string error, bool shouldQueue)
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
         using var app = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
@@ -35,7 +44,30 @@ public sealed class StorageRecoveryCandidateTests
             var start = DateTimeOffset.UtcNow.AddMinutes(-10);
             var source = WriteWave(raw, "one.wav", start);
             var original = await File.ReadAllBytesAsync(source);
+            var isTerminal = legacyKind == "terminal";
+            var end = start.AddSeconds(isTerminal ? 10 : 1);
+            string? microphone = null;
+            string? terminal = null;
+            byte[]? microphoneOriginal = null;
+            byte[]? terminalOriginal = null;
+            if (isTerminal)
+            {
+                microphone = WriteWave(raw, "microphone.wav", start);
+                microphoneOriginal = await File.ReadAllBytesAsync(microphone);
+                terminal = Path.Combine(raw, "terminal.wav");
+                using (var wave = new WaveFileWriter(terminal, new WaveFormat(16000, 16, 1))) wave.Write(new byte[14], 0, 14);
+                File.SetCreationTimeUtc(terminal, end.UtcDateTime);
+                File.SetLastWriteTimeUtc(terminal, end.UtcDateTime);
+                terminalOriginal = await File.ReadAllBytesAsync(terminal);
+            }
             var legacy = Path.Combine(processing, "automatic-recovery-legacy");
+            var isPartial = legacyKind.StartsWith("partial", StringComparison.Ordinal);
+            var partialStage = Path.Combine(processing, "partial-recovery-legacy");
+            if (isPartial)
+            {
+                Directory.CreateDirectory(partialStage);
+                if (legacyKind == "partial-nonempty") await File.WriteAllTextAsync(Path.Combine(partialStage, "notes.md"), "keep partial");
+            }
             if (legacyKind == "file") await File.WriteAllTextAsync(legacy, "keep");
             else
             {
@@ -50,18 +82,24 @@ public sealed class StorageRecoveryCandidateTests
             var builder = new ArtifactPathBuilder();
             var store = new SessionManifestStore(builder);
             await store.SaveAsync(new MeetingSessionManifest { SessionId = "riff-retry", DetectedTitle = "Synthetic",
-                Platform = MeetingPlatform.Manual, StartedAtUtc = start, EndedAtUtc = start.AddSeconds(1),
-                State = SessionState.Failed, RawChunkPaths = [source],
-                LoopbackCaptureSegments = [new(start, start.AddSeconds(1), [source], "device", "Speakers", "default")],
-                ProcessingOverrides = legacyKind.StartsWith("protected", StringComparison.Ordinal)
-                    ? new MeetingProcessingOverrides(null, null, ForceTranscription: true, ProtectExistingPublishedArtifacts: true) : null,
+                Platform = MeetingPlatform.Manual, StartedAtUtc = start, EndedAtUtc = end,
+                State = SessionState.Failed, RawChunkPaths = isTerminal ? [source, terminal!] : [source],
+                MicrophoneChunkPaths = isTerminal ? [microphone!] : [],
+                LoopbackCaptureSegments = isTerminal
+                    ? [new(start, start.AddSeconds(1), [source], "device", "Speakers", "default"),
+                        new(end.AddMilliseconds(100), end, [terminal!], "device", "Speakers", "default")]
+                    : [new(start, start.AddSeconds(1), [source], "device", "Speakers", "default")],
+                MicrophoneCaptureSegments = isTerminal ? [new(start, end, [microphone!])] : [],
+                ProcessingOverrides = legacyKind.StartsWith("protected", StringComparison.Ordinal) || isPartial || isTerminal
+                    ? new MeetingProcessingOverrides(null, null, ForceTranscription: true, ProtectExistingPublishedArtifacts: true, RecoverPartialAudio: isPartial) : null,
                 ErrorSummary = error,
                 TranscriptionStatus = new("transcription", StageExecutionState.Failed, start, error) }, manifestPath);
+            if (legacyKind == "partial-missing") File.Delete(source);
             var active = false;
             var checks = 0;
             var config = Config(root);
             var priorTranscript = Path.Combine(config.TranscriptOutputDir, builder.BuildFileStem(MeetingPlatform.Manual, start, "Synthetic") + ".md");
-            if (legacyKind == "protected-existing")
+            if (legacyKind.EndsWith("-existing", StringComparison.Ordinal))
             {
                 Directory.CreateDirectory(config.TranscriptOutputDir);
                 await File.WriteAllTextAsync(priorTranscript, "preserve transcript");
@@ -78,7 +116,14 @@ public sealed class StorageRecoveryCandidateTests
             Assert.Equal(shouldQueue, queued);
             if (shouldQueue)
             {
-                if (legacyKind == "protected-race")
+                if (isPartial)
+                {
+                    var pending = await store.LoadAsync(manifestPath);
+                    Assert.False(pending.ProcessingOverrides!.RecoverPartialAudio);
+                    Assert.True(pending.ProcessingOverrides.ProtectExistingPublishedArtifacts);
+                    Assert.True(pending.ProcessingOverrides.ForceTranscription);
+                }
+                if (legacyKind.EndsWith("-race", StringComparison.Ordinal))
                 {
                     await Assert.ThrowsAnyAsync<IOException>(() => Processor(store, builder, model, worker, () =>
                     {
@@ -89,7 +134,7 @@ public sealed class StorageRecoveryCandidateTests
                 }
                 else
                 {
-                    if (legacyKind == "protected-resume")
+                    if (legacyKind.EndsWith("-resume", StringComparison.Ordinal))
                     {
                         await Assert.ThrowsAsync<IOException>(() => Processor(store, builder, model, worker,
                             () => throw new IOException("Synthetic interruption.")).ProcessAsync(manifestPath, config));
@@ -100,9 +145,27 @@ public sealed class StorageRecoveryCandidateTests
                         active = false;
                         Assert.True(await QueueAsync());
                     }
-                    var result = await Processor(store, builder, model, worker, () => { }).ProcessAsync(manifestPath, config);
+                    var result = await Processor(store, builder, model, worker, () => { },
+                        isPartial ? TimeSpan.FromSeconds(5) : null).ProcessAsync(manifestPath, config);
                     Assert.True(File.Exists(result.MarkdownPath));
                     Assert.True(File.Exists(result.JsonPath));
+                    if (isTerminal)
+                    {
+                        var saved = await store.LoadAsync(manifestPath);
+                        Assert.Contains(saved.PartialAudioRecovery!.Gaps, gap => gap.Track == "system audio" &&
+                            gap.Start == TimeSpan.Zero && gap.End == TimeSpan.FromSeconds(10));
+                        Assert.Contains("incomplete", await File.ReadAllTextAsync(result.MarkdownPath), StringComparison.OrdinalIgnoreCase);
+                        Assert.Equal(terminalOriginal, await File.ReadAllBytesAsync(terminal!));
+                        Assert.Equal(microphoneOriginal, await File.ReadAllBytesAsync(microphone!));
+                    }
+                    if (isPartial)
+                    {
+                        using var document = JsonDocument.Parse(await File.ReadAllTextAsync(result.JsonPath));
+                        var segments = document.RootElement.GetProperty("segments").EnumerateArray().ToArray();
+                        Assert.NotEmpty(segments);
+                        Assert.All(segments, segment => Assert.True(TimeSpan.Parse(segment.GetProperty("end").GetString()!) <= TimeSpan.FromSeconds(1)));
+                        Assert.Contains("Synthetic", await File.ReadAllTextAsync(result.MarkdownPath));
+                    }
                 }
                 Assert.True(Directory.Exists(legacy));
                 Assert.Empty(Directory.EnumerateFileSystemEntries(legacy));
@@ -112,9 +175,16 @@ public sealed class StorageRecoveryCandidateTests
             else
             {
                 Assert.Empty(Directory.EnumerateFileSystemEntries(legacy));
-                if (legacyKind == "protected-existing") Assert.Equal("preserve transcript", await File.ReadAllTextAsync(priorTranscript));
+                if (legacyKind.EndsWith("-existing", StringComparison.Ordinal)) Assert.Equal("preserve transcript", await File.ReadAllTextAsync(priorTranscript));
             }
-            Assert.Equal(original, await File.ReadAllBytesAsync(source));
+            if (isPartial)
+            {
+                Assert.True(Directory.Exists(partialStage));
+                if (legacyKind == "partial-nonempty") Assert.Equal("keep partial", await File.ReadAllTextAsync(Path.Combine(partialStage, "notes.md")));
+                else Assert.Empty(Directory.EnumerateFileSystemEntries(partialStage));
+            }
+            if (legacyKind == "partial-missing") Assert.False(File.Exists(source));
+            else Assert.Equal(original, await File.ReadAllBytesAsync(source));
         }
         finally { Directory.Delete(root, true); }
     }
@@ -345,8 +415,9 @@ public sealed class StorageRecoveryCandidateTests
         }).ProcessAsync(Path.Combine(root, "work", "session", "manifest.json"), Config(root)).GetAwaiter().GetResult();
     }
 
-    private static SessionProcessor Processor(SessionManifestStore store, ArtifactPathBuilder builder, string model, string worker, Action onRun) =>
-        new(store, builder, new WaveChunkMerger(), new Provider(model, worker, onRun), new NoDiarization(),
+    private static SessionProcessor Processor(SessionManifestStore store, ArtifactPathBuilder builder, string model, string worker, Action onRun,
+        TimeSpan? syntheticEnd = null) =>
+        new(store, builder, new WaveChunkMerger(), new Provider(model, worker, onRun, syntheticEnd), new NoDiarization(),
             new TranscriptRenderer(), new FilePublishService());
 
     private static AppConfig Config(string root) => new() { WorkDir = Path.Combine(root, "work"),
@@ -362,7 +433,7 @@ public sealed class StorageRecoveryCandidateTests
         return path;
     }
 
-    private sealed class Provider(string model, string worker, Action onRun) : IProfileBoundTranscriptionProvider
+    private sealed class Provider(string model, string worker, Action onRun, TimeSpan? syntheticEnd) : IProfileBoundTranscriptionProvider
     {
         public string ProviderId => "synthetic";
         public string ModelPath => model;
@@ -371,7 +442,7 @@ public sealed class StorageRecoveryCandidateTests
         public Task<TranscriptionResult> TranscribeAsync(string audioPath, CancellationToken token)
         {
             onRun();
-            return Task.FromResult(new TranscriptionResult([new TranscriptSegment(TimeSpan.Zero, TimeSpan.FromSeconds(1), null, "Synthetic")], "en", null));
+            return Task.FromResult(new TranscriptionResult([new TranscriptSegment(TimeSpan.Zero, syntheticEnd ?? TimeSpan.FromSeconds(1), null, "Synthetic")], "en", null));
         }
     }
 

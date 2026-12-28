@@ -156,7 +156,7 @@ internal static class CaptureGapTimeline
         return result;
     }
 
-    private static List<Gap> MergeGaps(IEnumerable<Gap> gaps)
+    internal static List<Gap> MergeGaps(IEnumerable<Gap> gaps)
     {
         var result = new List<Gap>();
         foreach (var gap in gaps.Where(gap => gap.End > gap.Start).OrderBy(gap => gap.Track).ThenBy(gap => gap.Start))
