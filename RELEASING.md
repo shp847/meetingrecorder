@@ -175,9 +175,11 @@ scripts\Upload-ReleaseAssets.cmd -DryRun
 
 The upload helper now queues changed GitHub assets in parallel and prints coarse `Upload progress:` snapshots while larger files are in flight, instead of the very noisy per-chunk PowerShell web progress output.
 
+`-PackageRoot` accepts an absolute path or a path relative to the repository. The helper rebuilds missing or stale assets only when the source is clean and both the selected package path and default publish output are absent. If either already exists, preserve it and build into fresh dedicated paths before uploading.
+
 Large uploads now force infinite request and read/write timeouts inside the background upload workers, so the main release ZIP and MSI are not canceled by the default .NET web-request timeout on slower corporate links.
 
-It also validates `release-source.json` before upload. If the current repo source state is clean but the packaged installer assets are stale, the helper now rebuilds them automatically before continuing. If the current source state is dirty, it still fails fast and now reports that dirty-worktree blocker before any stale-asset metadata warning.
+It also validates `release-source.json` before upload. If the current source state is dirty, it fails fast and reports that blocker before any stale-asset metadata warning. Existing package or publish output is preserved when a rebuild would otherwise be needed.
 
 The command wrapper now normalizes its working directory before invoking `cmd.exe`/PowerShell, which avoids the Codex app `\\?\C:\...` current-directory issue.
 
@@ -364,7 +366,7 @@ Important:
 - the built-in Standard and Higher Accuracy options only work as downloads when all four curated assets are uploaded as release assets
 - the MSI/ZIP payload no longer bundles Standard model payloads, so a successful install may still resume transcription setup at first launch when downloads are blocked
 - `Build-Release.ps1 -UploadToGitHubLatestRelease` can automate the upload step when a GitHub token is available
-- `Upload-ReleaseAssets.cmd` is the lighter-weight helper when you want to update the latest release without manually rebuilding first; it will self-heal stale installer assets by running `Build-Installer.ps1` when the current repo source state is clean
+- `Upload-ReleaseAssets.cmd` is the lighter-weight helper for uploading current assets; it can build missing assets from clean source when the selected package path and default publish output do not already exist
 - `Upload-ReleaseAssets.cmd` skips the EXE and MSI by default unless you pass `-Installers`
 
 ## Smoke Test After Publishing

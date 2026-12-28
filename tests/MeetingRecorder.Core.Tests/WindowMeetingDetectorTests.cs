@@ -506,7 +506,10 @@ public sealed class WindowMeetingDetectorTests
                         "Meet - yzz-yeqg-mdc",
                         "https://meet.google.com/yzz-yeqg-mdc"),
                 ],
-                null)));
+                null)),
+            // This checks metadata attribution; a separate blocking-probe test
+            // specifies and verifies the short timeout behavior.
+            audioTimeout: TimeSpan.FromSeconds(10));
 
         var result = detector.DetectBestCandidate();
 

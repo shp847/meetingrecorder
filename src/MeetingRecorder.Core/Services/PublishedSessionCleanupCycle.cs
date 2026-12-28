@@ -132,7 +132,8 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
     internal async Task<PublishedSessionWorkCleanupResult> RunAsync(string workDir, string outputDir,
         Func<bool> mayContinue, CancellationToken cancellationToken, int maximumSessions = 16,
         AppConfig? retentionConfig = null, Func<MeetingSessionManifest, bool>? terminalFailure = null,
-        Func<string, long>? availableFreeBytes = null, Action<string>? cloudDecision = null)
+        Func<string, long>? availableFreeBytes = null, Action<string>? cloudDecision = null,
+        Func<bool>? externalWorkerRunning = null)
     {
         ArgumentNullException.ThrowIfNull(mayContinue);
         if (maximumSessions <= 0) throw new ArgumentOutOfRangeException(nameof(maximumSessions));
@@ -326,7 +327,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                         await ImportedWorkRestager.RestorePendingUnpinAsync(store, manifestPath, retentionConfig,
                             mayContinue, cancellationToken);
                         var recovery = await PublishedPartialRecoveryMaintenance.RunAsync(store, manifestPath,
-                            retentionConfig, mayContinue, cancellationToken);
+                            retentionConfig, mayContinue, cancellationToken, externalWorkerRunning: externalWorkerRunning);
                         pruned += recovery.SessionsPruned;
                         bytes += recovery.BytesReclaimed;
                         restored += recovery.PartialRecoveryArtifactsRestored;

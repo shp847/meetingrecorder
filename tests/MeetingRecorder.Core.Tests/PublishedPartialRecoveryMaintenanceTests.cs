@@ -237,6 +237,19 @@ public sealed class PublishedPartialRecoveryMaintenanceTests
         Assert.True(File.Exists(fixture.Markdown));
     }
 
+    [Fact]
+    public async Task IdleRotationDefersWhileItsWorkerIsRunning()
+    {
+        using var fixture = new Publication();
+        using var app = AppDataPaths.PushTestAppRoot(fixture.AppRoot);
+        await fixture.CreateAsync("matching");
+        Assert.Equal(0, (await fixture.RunCycleAsync(workerRunning: true)).BytesReclaimed);
+        Assert.True(File.Exists(fixture.StagedPart));
+        Assert.True((await fixture.RunCycleAsync()).BytesReclaimed > 0);
+        Assert.True(File.Exists(fixture.PlaybackPart));
+        Assert.True(File.Exists(fixture.Markdown));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -361,10 +374,10 @@ public sealed class PublishedPartialRecoveryMaintenanceTests
         }
 
         public Task<PublishedSessionWorkCleanupResult> RunAsync() => PublishedPartialRecoveryMaintenance.RunAsync(
-            _store, Manifest, Config, () => true, CancellationToken.None, (_, _) => true);
+            _store, Manifest, Config, () => true, CancellationToken.None, (_, _) => true, externalWorkerRunning: () => false);
 
         public Task<PublishedSessionWorkCleanupResult> RunAtAsync(DateTimeOffset now) => PublishedPartialRecoveryMaintenance.RunAsync(
-            _store, Manifest, Config, () => true, CancellationToken.None, (_, _) => true, utcNow: () => now);
+            _store, Manifest, Config, () => true, CancellationToken.None, (_, _) => true, externalWorkerRunning: () => false, utcNow: () => now);
 
         public async Task<DateTimeOffset> AssessedAtAsync()
         {
@@ -376,12 +389,12 @@ public sealed class PublishedPartialRecoveryMaintenanceTests
             _store, Manifest, Config, () => true, CancellationToken.None, (_, _) => true, externalWorkerRunning: running);
 
         public Task<PublishedSessionWorkCleanupResult> RunWithSpaceAsync(Func<string, long, bool> space) => PublishedPartialRecoveryMaintenance.RunAsync(
-            _store, Manifest, Config, () => true, CancellationToken.None, space);
+            _store, Manifest, Config, () => true, CancellationToken.None, space, externalWorkerRunning: () => false);
         public Task<string?> ReadStatusAsync() => PublishedPartialRecoveryMaintenance.ReadStatusAsync(Manifest, CancellationToken.None);
 
         public Task<PublishedSessionWorkCleanupResult> RunWithRestoredUnpinAsync() => PublishedPartialRecoveryMaintenance.RunAsync(
             _store, Manifest, Config, () => true, CancellationToken.None, (_, _) => true,
-            restoreCloudIntent: (_, _) => Task.FromResult(CloudHydrationIntent.RestoreDecision.Restored));
+            restoreCloudIntent: (_, _) => Task.FromResult(CloudHydrationIntent.RestoreDecision.Restored), externalWorkerRunning: () => false);
 
         public Task<PublishedSessionWorkCleanupResult> RunCloudAsync(string scenario) => PublishedPartialRecoveryMaintenance.RunAsync(
             _store, Manifest, Config, () => true, CancellationToken.None, (_, _) => true,
@@ -393,7 +406,7 @@ public sealed class PublishedPartialRecoveryMaintenanceTests
                 if (scenario == "not-verified" || !string.Equals(hash, expected, StringComparison.OrdinalIgnoreCase)) return null;
                 if (scenario == "hold") await File.WriteAllTextAsync(Path.Combine(Session, "keep-audio"), "", token);
                 return new CloudProof(scenario != "lost-sync");
-            });
+            }, externalWorkerRunning: () => false);
 
         private sealed class CloudProof(bool valid) : ICloudComparisonLease
         {
@@ -401,8 +414,8 @@ public sealed class PublishedPartialRecoveryMaintenanceTests
             public ValueTask DisposeAsync() => ValueTask.CompletedTask;
         }
 
-        public Task<PublishedSessionWorkCleanupResult> RunCycleAsync() => new PublishedSessionCleanupCycle(_store).RunAsync(
-            Config.WorkDir, Config.AudioOutputDir, () => true, CancellationToken.None, retentionConfig: Config);
+        public Task<PublishedSessionWorkCleanupResult> RunCycleAsync(bool workerRunning = false) => new PublishedSessionCleanupCycle(_store).RunAsync(
+            Config.WorkDir, Config.AudioOutputDir, () => true, CancellationToken.None, retentionConfig: Config, externalWorkerRunning: () => workerRunning);
 
         private static void WriteWave(string path, short sample)
         {

@@ -237,6 +237,13 @@ function Repair-ReleaseAssetsForUploadIfNeeded {
         return
     }
 
+    # The installer build clears its package directory and the default portable
+    # bundle. Existing content may include material the user needs to keep.
+    $defaultPublishRoot = Join-Path $RepoRoot ".artifacts\publish\win-x64"
+    if ((Test-Path -LiteralPath $PackagePath) -or (Test-Path -LiteralPath $defaultPublishRoot)) {
+        throw "Cannot automatically rebuild over existing package or publish output. Preserve it and build to fresh dedicated paths before uploading."
+    }
+
     Write-Host ("Installer assets are stale for upload: {0}" -f $evaluation.RebuildReason)
     Write-Host "Rebuilding installer assets from the current clean repo state before upload..."
     Invoke-InstallerAssetRebuild -RepoRoot $RepoRoot -PackageRootArgument $PackageRootArgument
@@ -902,7 +909,11 @@ function Sync-InstallerAssetsToGitHubLatestRelease {
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $script:RepoInformationalVersion = Get-RepoInformationalVersion -RepoRoot $repoRoot
-$packagePath = Join-Path $repoRoot $PackageRoot
+$packagePath = if ([IO.Path]::IsPathRooted($PackageRoot)) {
+    [IO.Path]::GetFullPath($PackageRoot)
+} else {
+    [IO.Path]::GetFullPath((Join-Path $repoRoot $PackageRoot))
+}
 $repositoryInfo = Get-GitHubRepositoryInfo -RepoRoot $repoRoot
 $resolvedGitHubToken = Resolve-GitHubToken -ExplicitToken $GitHubToken
 Repair-ReleaseAssetsForUploadIfNeeded -RepoRoot $repoRoot -PackagePath $packagePath -PackageRootArgument $PackageRoot
