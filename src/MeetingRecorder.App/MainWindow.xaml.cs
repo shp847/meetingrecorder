@@ -3598,10 +3598,10 @@ public partial class MainWindow : Window
                 .TryQueueNextAsync(config, (path, token) => _recoveryModelProbe.IsReadyAsync(path, token), MayDispatch,
                     path => _processingQueue.ContainsManifestWork(path),
                     (path, token) => _processingQueue.EnqueueAsync(path, ProcessingWorkPriority.Cleanup, token), preparation.Token), preparation.Token);
-            if (queued) RequestMeetingRefreshForCurrentContext(MeetingRefreshMode.Full, "disk-space recovery queued");
+            if (queued) RequestMeetingRefreshForCurrentContext(MeetingRefreshMode.Full, "capture recovery queued");
         }
         catch (OperationCanceledException) when (preparation.IsCancellationRequested) { }
-        catch (Exception exception) { _logger.Log($"Disk-space recovery will be checked later: {exception.GetType().Name}."); }
+        catch (Exception exception) { _logger.Log($"Capture recovery will be checked later: {exception.GetType().Name}."); }
         finally { if (ReferenceEquals(_automaticPreparationCts, preparation)) _automaticPreparationCts = null; }
     }
 

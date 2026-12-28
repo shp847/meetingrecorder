@@ -88,7 +88,7 @@ internal sealed class StorageBlockedCaptureRecoveryService(SessionManifestStore 
                         RequireNewPublishedArtifacts = true,
                     },
                     TranscriptionStatus = new("transcription", StageExecutionState.Queued, DateTimeOffset.UtcNow,
-                        "Retrying after disk space recovered.") };
+                        "Retrying recovery in bounded audio parts.") };
                 var admitted = await MeetingReprocessingTransaction.QueueIfUnchangedAsync(manifestPath, manifest, queued,
                     (item, cancellation) => store.SaveAsync(item, manifestPath, cancellation),
                     cancellation => store.LoadAsync(manifestPath, cancellation),
@@ -114,9 +114,15 @@ internal sealed class StorageBlockedCaptureRecoveryService(SessionManifestStore 
         var processing = Path.Combine(sessionRoot, "processing");
         if (!Directory.Exists(processing)) return !File.Exists(processing);
         if (!MeetingRecoverySourceInspector.HasNoReparseAncestors(processing, sessionRoot)) return false;
-        // Older stages have no durable ownership proof. Do not create another
-        // copy or adopt their contents until resumable recovery can verify them.
-        return !Directory.EnumerateFileSystemEntries(processing, "automatic-recovery-*", SearchOption.TopDirectoryOnly).Any();
+        // Leave old stages in place. Empty ordinary directories contain no
+        // staged transcript or audio and do not need to block a new retry.
+        foreach (var entry in Directory.EnumerateFileSystemEntries(processing, "automatic-recovery-*", SearchOption.TopDirectoryOnly))
+        {
+            var attributes = File.GetAttributes(entry);
+            if ((attributes & FileAttributes.Directory) == 0 || (attributes & FileAttributes.ReparsePoint) != 0 ||
+                Directory.EnumerateFileSystemEntries(entry).Any()) return false;
+        }
+        return true;
     }
 
     private static bool IsCandidate(MeetingSessionManifest manifest, string root, AppConfig config, ArtifactPathBuilder paths)
@@ -134,6 +140,9 @@ internal sealed class StorageBlockedCaptureRecoveryService(SessionManifestStore 
         var hasTransaction = File.Exists(transaction) && hasProgress &&
             CloudFileStorageOptimizer.IsLocalContentReadable(transaction) &&
             MeetingRecoverySourceInspector.HasNoReparseAncestors(transaction, root);
+        var knownRiffFailure = string.Equals(manifest.ErrorSummary, "Not a WAVE file - no RIFF header", StringComparison.OrdinalIgnoreCase);
+        var protectedRiffRetry = manifest.ProcessingOverrides is { ForceTranscription: true, ProtectExistingPublishedArtifacts: true } &&
+            (knownRiffFailure || count > 0 && hasProgress);
         if (manifest.State != SessionState.Failed || manifest.TranscriptionStatus.State != StageExecutionState.Failed ||
             count < 0 || count == int.MaxValue || failureAt == default || failureAt > now ||
             manifest.AutomaticStorageRecoveryGeneration == Guid.Empty ||
@@ -144,14 +153,16 @@ internal sealed class StorageBlockedCaptureRecoveryService(SessionManifestStore 
             manifest.ProcessingMetadata is not null || manifest.Summary is not null ||
             manifest.AutomaticModelRecoveryAttemptId is not null || manifest.AutomaticModelRecoveryRetryAfterUtc is not null ||
             manifest.TranscriptionBlockReason is not null ||
-            manifest.ProcessingOverrides is { ForceTranscription: true } or { ForceSpeakerLabeling: true } or
-                { ProtectExistingPublishedArtifacts: true } or { RecoverPartialAudio: true } or
+            !protectedRiffRetry && (manifest.ProcessingOverrides?.ForceTranscription == true ||
+                manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true) ||
+            manifest.ProcessingOverrides is { ForceSpeakerLabeling: true } or { RecoverPartialAudio: true } or
                 { ReusePriorTranscriptForRecovery: true } or
                 { TranscriptionModelPath: not null } ||
             count == 0 && manifest.ProcessingOverrides?.RequireNewPublishedArtifacts == true ||
             File.Exists(Path.Combine(root, "keep-audio")) ||
             !((manifest.ErrorSummary ?? "").Contains("not enough space on the disk", StringComparison.OrdinalIgnoreCase) ||
               (manifest.ErrorSummary ?? "").Contains("not enough free space to stage", StringComparison.OrdinalIgnoreCase) ||
+              knownRiffFailure ||
               count > 0 && hasProgress)) return false;
         if (File.Exists(stage) || Directory.Exists(progress) || Directory.Exists(transaction) ||
             File.Exists(progress) && !hasProgress || File.Exists(transaction) && !hasTransaction ||

@@ -11,6 +11,114 @@ namespace MeetingRecorder.Core.Tests;
 
 public sealed class StorageRecoveryCandidateTests
 {
+    [Theory]
+    [InlineData("empty", "Not a WAVE file - no RIFF header", true)]
+    [InlineData("nonempty", "Not a WAVE file - no RIFF header", false)]
+    [InlineData("file", "Not a WAVE file - no RIFF header", false)]
+    [InlineData("growing", "Not a WAVE file - no RIFF header", false)]
+    [InlineData("empty", "Different RIFF error", false)]
+    [InlineData("protected", "Not a WAVE file - no RIFF header", true)]
+    [InlineData("protected-existing", "Not a WAVE file - no RIFF header", false)]
+    [InlineData("protected-race", "Not a WAVE file - no RIFF header", true)]
+    [InlineData("protected-resume", "Not a WAVE file - no RIFF header", true)]
+    public async Task RiffFailureRetriesOnlyWithEmptyLegacyStage(string legacyKind, string error, bool shouldQueue)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        using var app = AppDataPaths.PushTestAppRoot(Path.Combine(root, "app"));
+        var session = Path.Combine(root, "work", "session");
+        var raw = Path.Combine(session, "raw");
+        var processing = Path.Combine(session, "processing");
+        Directory.CreateDirectory(raw);
+        Directory.CreateDirectory(processing);
+        try
+        {
+            var start = DateTimeOffset.UtcNow.AddMinutes(-10);
+            var source = WriteWave(raw, "one.wav", start);
+            var original = await File.ReadAllBytesAsync(source);
+            var legacy = Path.Combine(processing, "automatic-recovery-legacy");
+            if (legacyKind == "file") await File.WriteAllTextAsync(legacy, "keep");
+            else
+            {
+                Directory.CreateDirectory(legacy);
+                if (legacyKind == "nonempty") await File.WriteAllTextAsync(Path.Combine(legacy, "notes.md"), "keep");
+            }
+            var model = Path.Combine(root, "model.bin");
+            var worker = Path.Combine(root, "worker.bin");
+            await File.WriteAllTextAsync(model, "synthetic model");
+            await File.WriteAllTextAsync(worker, "synthetic worker");
+            var manifestPath = Path.Combine(session, "manifest.json");
+            var builder = new ArtifactPathBuilder();
+            var store = new SessionManifestStore(builder);
+            await store.SaveAsync(new MeetingSessionManifest { SessionId = "riff-retry", DetectedTitle = "Synthetic",
+                Platform = MeetingPlatform.Manual, StartedAtUtc = start, EndedAtUtc = start.AddSeconds(1),
+                State = SessionState.Failed, RawChunkPaths = [source],
+                LoopbackCaptureSegments = [new(start, start.AddSeconds(1), [source], "device", "Speakers", "default")],
+                ProcessingOverrides = legacyKind.StartsWith("protected", StringComparison.Ordinal)
+                    ? new MeetingProcessingOverrides(null, null, ForceTranscription: true, ProtectExistingPublishedArtifacts: true) : null,
+                ErrorSummary = error,
+                TranscriptionStatus = new("transcription", StageExecutionState.Failed, start, error) }, manifestPath);
+            var active = false;
+            var checks = 0;
+            var config = Config(root);
+            var priorTranscript = Path.Combine(config.TranscriptOutputDir, builder.BuildFileStem(MeetingPlatform.Manual, start, "Synthetic") + ".md");
+            if (legacyKind == "protected-existing")
+            {
+                Directory.CreateDirectory(config.TranscriptOutputDir);
+                await File.WriteAllTextAsync(priorTranscript, "preserve transcript");
+            }
+            async Task<bool> QueueAsync() => await new StorageBlockedCaptureRecoveryService(store, builder).TryQueueNextAsync(config,
+                (_, _) => Task.FromResult(true), () => true, _ => active,
+                (_, _) => { active = true; return Task.CompletedTask; }, CancellationToken.None,
+                _ =>
+                {
+                    if (legacyKind == "growing" && ++checks == 3) File.WriteAllText(Path.Combine(legacy, "notes.md"), "keep");
+                    return 30L * 1024 * 1024 * 1024;
+                });
+            var queued = await QueueAsync();
+            Assert.Equal(shouldQueue, queued);
+            if (shouldQueue)
+            {
+                if (legacyKind == "protected-race")
+                {
+                    await Assert.ThrowsAnyAsync<IOException>(() => Processor(store, builder, model, worker, () =>
+                    {
+                        Directory.CreateDirectory(config.TranscriptOutputDir);
+                        File.WriteAllText(priorTranscript, "preserve transcript");
+                    }).ProcessAsync(manifestPath, config));
+                    Assert.Equal("preserve transcript", await File.ReadAllTextAsync(priorTranscript));
+                }
+                else
+                {
+                    if (legacyKind == "protected-resume")
+                    {
+                        await Assert.ThrowsAsync<IOException>(() => Processor(store, builder, model, worker,
+                            () => throw new IOException("Synthetic interruption.")).ProcessAsync(manifestPath, config));
+                        var failed = await store.LoadAsync(manifestPath);
+                        var old = DateTimeOffset.UtcNow.AddDays(-2);
+                        await store.SaveAsync(failed with { AutomaticStorageRecoveryFirstFailureAtUtc = old.AddHours(-1),
+                            TranscriptionStatus = failed.TranscriptionStatus with { UpdatedAtUtc = old } }, manifestPath);
+                        active = false;
+                        Assert.True(await QueueAsync());
+                    }
+                    var result = await Processor(store, builder, model, worker, () => { }).ProcessAsync(manifestPath, config);
+                    Assert.True(File.Exists(result.MarkdownPath));
+                    Assert.True(File.Exists(result.JsonPath));
+                }
+                Assert.True(Directory.Exists(legacy));
+                Assert.Empty(Directory.EnumerateFileSystemEntries(legacy));
+            }
+            else if (legacyKind == "file") Assert.Equal("keep", await File.ReadAllTextAsync(legacy));
+            else if (legacyKind is "nonempty" or "growing") Assert.Equal("keep", await File.ReadAllTextAsync(Path.Combine(legacy, "notes.md")));
+            else
+            {
+                Assert.Empty(Directory.EnumerateFileSystemEntries(legacy));
+                if (legacyKind == "protected-existing") Assert.Equal("preserve transcript", await File.ReadAllTextAsync(priorTranscript));
+            }
+            Assert.Equal(original, await File.ReadAllBytesAsync(source));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     [Fact]
     public async Task QueueFailureDoesNotRollBackOverNewUnknownMetadata()
     {
