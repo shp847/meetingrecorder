@@ -435,8 +435,8 @@ public sealed class MeetingOutputCatalogService
         var recoveredPortions = GetOwnedRecoveryPortions(audioOutputDir, transcriptOutputDir, manifestInfoByStem, cancellationToken,
             out var recoveryDirectoryStems);
         var fragmentOutputs = FindAccidentalFragmentOutputs(audioOutputDir, workDir, manifestInfoByStem, recoveredPortions, cancellationToken);
-        AddArtifacts(pathsByStem, audioOutputDir, cancellationToken, recoveredPortions);
-        AddArtifacts(pathsByStem, transcriptOutputDir, cancellationToken, recoveredPortions);
+        AddArtifacts(pathsByStem, audioOutputDir, transcriptOutputDir, cancellationToken, recoveredPortions);
+        AddArtifacts(pathsByStem, transcriptOutputDir, transcriptOutputDir, cancellationToken, recoveredPortions);
         AddManifestOnlyRecords(pathsByStem, manifestInfoByStem, cancellationToken);
 
         return pathsByStem.Values.Where(record => !fragmentOutputs.Contains(record.Stem))
@@ -1789,7 +1789,7 @@ public sealed class MeetingOutputCatalogService
         return ignored;
     }
 
-    private static void AddArtifacts(IDictionary<string, MeetingOutputMutableRecord> pathsByStem, string directory, CancellationToken cancellationToken,
+    private static void AddArtifacts(IDictionary<string, MeetingOutputMutableRecord> pathsByStem, string directory, string transcriptRoot, CancellationToken cancellationToken,
         IReadOnlySet<string> recoveredPortions)
     {
         if (!Directory.Exists(directory))
@@ -1801,6 +1801,7 @@ public sealed class MeetingOutputCatalogService
         {
             cancellationToken.ThrowIfCancellationRequested();
             if (recoveredPortions.Contains(Path.GetFullPath(path))) continue;
+            if (UnverifiedImportSnapshotBackup.IsBackupArtifact(path, transcriptRoot)) continue;
             var stem = Path.GetFileNameWithoutExtension(path);
             if (string.IsNullOrWhiteSpace(stem))
             {

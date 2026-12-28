@@ -142,7 +142,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
         Func<bool> mayContinue, CancellationToken cancellationToken, int maximumSessions = 16,
         AppConfig? retentionConfig = null, Func<MeetingSessionManifest, bool>? terminalFailure = null,
         Func<string, long>? availableFreeBytes = null, Action<string>? cloudDecision = null,
-        Func<bool>? externalWorkerRunning = null)
+        Func<bool>? externalWorkerRunning = null, Func<string, bool>? unverifiedSnapshotCloud = null)
     {
         ArgumentNullException.ThrowIfNull(mayContinue);
         if (maximumSessions <= 0) throw new ArgumentOutOfRangeException(nameof(maximumSessions));
@@ -261,6 +261,13 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     try
                     {
                         checks++;
+                        importPhase = "snapshot-backup";
+                        var backup = await UnverifiedImportSnapshotBackup.RunAsync(store,
+                            Path.Combine(candidate.Path, "manifest.json"), retentionConfig, mayContinue, cancellationToken,
+                            isCloud: unverifiedSnapshotCloud, workerRunning: externalWorkerRunning, freeBytes: availableFreeBytes);
+                        if (backup == UnverifiedImportSnapshotBackup.Outcome.Created)
+                            cloudDecision?.Invoke("import-unverified-snapshot-created");
+                        importPhase = "local";
                         var reclaimed = await ImportedWorkRetentionCleanup.TryReclaimAsync(store,
                             Path.Combine(candidate.Path, "manifest.json"), retentionConfig, catalog, mayContinue, cancellationToken,
                             checkpoint: point => importPhase = "local-" + point, availableFreeBytes: availableFreeBytes);
