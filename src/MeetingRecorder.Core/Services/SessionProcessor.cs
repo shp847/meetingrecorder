@@ -130,20 +130,32 @@ public sealed class SessionProcessor
         CancellationToken cancellationToken)
     {
         var manifest = await ManifestStore.LoadAsync(manifestPath, cancellationToken);
-        var protectExistingPublishedArtifacts = manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true;
+        var protectExistingPublishedArtifacts = manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true ||
+            manifest.ProcessingOverrides?.RequireNewPublishedArtifacts == true;
+        var storageRecovery = manifest.AutomaticStorageRecoveryGeneration is not null;
+        var autoRecoveryRequested = manifest.AutomaticModelRecoveryOwnershipVersion is not null || manifest.AutomaticModelRecoverySha256 is not null ||
+            manifest.AutomaticModelRecoveryAudioSha256 is not null || manifest.AutomaticModelRecoveryPublishedAudioSha256 is not null ||
+            manifest.AutomaticModelRecoveryAttemptId is not null;
+        if (storageRecovery && (manifest.AutomaticStorageRecoveryGeneration == Guid.Empty ||
+            manifest.ProcessingOverrides?.RequireNewPublishedArtifacts != true || autoRecoveryRequested ||
+            manifest.ImportedSourceAudio is not null || manifest.PartialAudioRecovery is not null ||
+            manifest.ProcessingOverrides?.RecoverPartialAudio == true))
+            throw new IOException("Conflicting storage recovery work was held; the original meeting was kept.");
         var sessionRoot = Path.GetDirectoryName(manifestPath)
             ?? throw new InvalidOperationException("Manifest path must include a session directory.");
+        if (storageRecovery && !StorageRecoveryManifestGuard.IsSafeToRewrite(manifestPath, sessionRoot, manifest, cancellationToken))
+            throw new AutomaticRecoveryConflictException(manifest.AutomaticModelRecoveryAttemptId);
         var processingRoot = Path.Combine(sessionRoot, "processing");
         if (protectExistingPublishedArtifacts)
             processingRoot = Path.Combine(processingRoot, "automatic-recovery-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(processingRoot);
-
         var title = string.IsNullOrWhiteSpace(manifest.DetectedTitle) ? manifest.SessionId : manifest.DetectedTitle;
         var stem = manifest.ImportedSourceAudio is null
             ? PathBuilder.BuildFileStem(manifest.Platform, manifest.StartedAtUtc, title)
             : PathBuilder.BuildImportedFileStem(manifest.Platform, manifest.StartedAtUtc, title, manifest.SessionId);
         if (protectExistingPublishedArtifacts && ProtectedPublicationTransaction.Exists(manifestPath))
         {
+            if (storageRecovery)
+                throw new IOException("A different publication is already in progress; existing meeting files were kept.");
             var recovered = await ProtectedPublicationTransaction.ResumeAsync(manifest, manifestPath, stem, config, cancellationToken);
             var note = await ProtectedPublicationTransaction.GetRecoveryNoteAsync(manifest, manifestPath, stem, config, cancellationToken);
             await ManifestStore.SaveAsync(manifest with { State = SessionState.Published, TranscriptRecoveryNote = note,
@@ -154,11 +166,8 @@ public sealed class SessionProcessor
             ProtectedPublicationTransaction.MarkCompleted(manifestPath);
             return recovered;
         }
-        var autoRecoveryRequested = manifest.AutomaticModelRecoveryOwnershipVersion is not null || manifest.AutomaticModelRecoverySha256 is not null ||
-            manifest.AutomaticModelRecoveryAudioSha256 is not null || manifest.AutomaticModelRecoveryPublishedAudioSha256 is not null ||
-            manifest.AutomaticModelRecoveryAttemptId is not null;
         var splitCapture = !autoRecoveryRequested && manifest.ProcessingOverrides?.RecoverPartialAudio != true &&
-            manifest.PartialAudioRecovery is null && BoundedCaptureAudioWriter.NeedsSplit(manifest);
+            manifest.PartialAudioRecovery is null && (storageRecovery || BoundedCaptureAudioWriter.NeedsSplit(manifest));
         if (splitCapture || protectExistingPublishedArtifacts && manifest.ProcessingOverrides?.RecoverPartialAudio == true)
         {
             try
@@ -168,13 +177,21 @@ public sealed class SessionProcessor
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
-                await ManifestStore.SaveAsync(manifest with { State = SessionState.Failed,
+                var failed = manifest with { State = SessionState.Failed,
                     ErrorSummary = exception.Message,
-                    TranscriptionStatus = new ProcessingStageStatus("transcription", StageExecutionState.Failed, DateTimeOffset.UtcNow, exception.Message) },
-                    manifestPath, CancellationToken.None);
+                    TranscriptionStatus = new ProcessingStageStatus("transcription", StageExecutionState.Failed, DateTimeOffset.UtcNow, exception.Message) };
+                if (storageRecovery)
+                {
+                    if (!StorageRecoveryManifestGuard.IsSafeToRewrite(manifestPath, sessionRoot, manifest, CancellationToken.None))
+                        throw new AutomaticRecoveryConflictException(manifest.AutomaticModelRecoveryAttemptId);
+                    var writer = await AutomaticRecoveryManifestWriter.CreateAsync(ManifestStore, manifestPath, manifest, CancellationToken.None);
+                    await writer.SaveAsync(failed, CancellationToken.None);
+                }
+                else await ManifestStore.SaveAsync(failed, manifestPath, CancellationToken.None);
                 throw;
             }
         }
+        Directory.CreateDirectory(processingRoot);
         SessionProcessingInput input;
         string sourceAudioPath;
         ExternalAudioImportJob? activeImportJob = null;

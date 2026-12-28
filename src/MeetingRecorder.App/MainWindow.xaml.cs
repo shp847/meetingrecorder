@@ -3574,8 +3574,35 @@ public partial class MainWindow : Window
             await TryResumeStagedPartialRecoveryAsync();
             await TryRunCloudRecoveryCycleAsync();
             await TryRunPublishedWorkCleanupAsync();
+            await TryResumeStorageBlockedCaptureAsync();
         }
         finally { _backgroundRecoverySequenceInProgress = false; }
+    }
+
+    private async Task TryResumeStorageBlockedCaptureAsync()
+    {
+        if (_automaticPreparationCts is not null || IsAutomaticCleanupSchedulerBlocked()) return;
+        var config = _liveConfig.Current;
+        using var preparation = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        _automaticPreparationCts = preparation;
+        bool MayDispatch() => !preparation.IsCancellationRequested && !IsShutdownRequested &&
+            !_recordingCoordinator.IsRecording && !_isRecordingTransitionInProgress && !_isUpdateInstallInProgress &&
+            !_automaticRecoveryPending && !_isReconcilingAutomaticRecovery && !_isApplyingSafeMeetingCleanupFixes &&
+            !_isDispatchingPendingMeetingCleanupWork && !IsUserMeetingMaintenanceInProgress() &&
+            ReferenceEquals(_automaticPreparationCts, preparation) && ReferenceEquals(config, _liveConfig.Current) &&
+            _processingQueue.GetStatusSnapshot().RunState == ProcessingQueueRunState.Idle;
+        try
+        {
+            if (!MayDispatch()) return;
+            var queued = await Task.Run(() => new StorageBlockedCaptureRecoveryService(_manifestStore, _pathBuilder)
+                .TryQueueNextAsync(config, (path, token) => _recoveryModelProbe.IsReadyAsync(path, token), MayDispatch,
+                    path => _processingQueue.ContainsManifestWork(path),
+                    (path, token) => _processingQueue.EnqueueAsync(path, ProcessingWorkPriority.Cleanup, token), preparation.Token), preparation.Token);
+            if (queued) RequestMeetingRefreshForCurrentContext(MeetingRefreshMode.Full, "disk-space recovery queued");
+        }
+        catch (OperationCanceledException) when (preparation.IsCancellationRequested) { }
+        catch (Exception exception) { _logger.Log($"Disk-space recovery will be checked later: {exception.GetType().Name}."); }
+        finally { if (ReferenceEquals(_automaticPreparationCts, preparation)) _automaticPreparationCts = null; }
     }
 
     private async Task TryRunPublishedWorkCleanupAsync()

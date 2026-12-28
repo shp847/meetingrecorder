@@ -17,7 +17,7 @@ internal sealed class ImportedWorkReceiptLease : IAsyncDisposable
     private ImportedWorkReceiptLease(CloudProtectedDirectoryChain parents, FileStream content, string path)
     { _parents = parents; Content = content; Path = path; }
 
-    internal static ImportedWorkReceiptLease Open(string path, string sessionRoot, bool distinguishUnsafe = false)
+    internal static ImportedWorkReceiptLease Open(string path, string sessionRoot, bool distinguishUnsafe = false, bool canRetire = true)
     {
         IOException Unsafe(string message) => distinguishUnsafe ? new UnsafeImportedWorkReceiptException(message) : new IOException(message);
         if (!OperatingSystem.IsWindows() || !MeetingRecoverySourceInspector.InputsWithinRoots([path], [sessionRoot]) ||
@@ -30,7 +30,7 @@ internal sealed class ImportedWorkReceiptLease : IAsyncDisposable
         {
             const uint read = 0x80000000, delete = 0x10000, readAttributes = 0x80, openExisting = 3;
             const uint noRecall = 0x00100000, openReparse = 0x00200000;
-            handle = CreateFile(ImportedOwnedRestage.ToExtendedPath(path), read | delete | readAttributes, (uint)FileShare.Read, IntPtr.Zero, openExisting,
+            handle = CreateFile(ImportedOwnedRestage.ToExtendedPath(path), read | (canRetire ? delete : 0) | readAttributes, (uint)FileShare.Read, IntPtr.Zero, openExisting,
                 noRecall | openReparse, IntPtr.Zero);
             if (handle.IsInvalid) throw new IOException("Recovery intent is unavailable.", new Win32Exception(Marshal.GetLastWin32Error()));
             if (!GetFileInformationByHandle(handle, out var info))

@@ -10,8 +10,9 @@ internal static class BoundedCaptureAudioWriter
     private const int SampleRate = TranscriptionAudioPreparer.WhisperSampleRate;
     private static readonly WaveFormat OutputFormat = new(SampleRate, 16, 1);
 
-    internal sealed record Part(string Path, TimeSpan Start, TimeSpan Duration);
-    private sealed record Chunk(string Path, long Start, long End);
+    internal sealed record Part(string Path, TimeSpan Start, TimeSpan Duration, string FileIdentity,
+        bool ComparedToRetained = false, CaptureAudioInputLease? ComparisonInputs = null);
+    private sealed record Chunk(string Path, long Start, long End, long InputOffset = 0);
     private sealed record Group(DateTimeOffset Start, DateTimeOffset? End, IReadOnlyList<string> Paths);
 
     internal static bool NeedsSplit(MeetingSessionManifest manifest) =>
@@ -25,6 +26,37 @@ internal static class BoundedCaptureAudioWriter
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Where(File.Exists).Sum(fileLength) >= 3_800_000_000L;
 
+    // Uses the same validated capture timeline and range construction as the
+    // writer. This is an estimate for admission only; inputs and free space
+    // must still be checked while processing and before publication.
+    internal static long EstimateOutputBytes(MeetingSessionManifest manifest, string sessionRoot,
+        CancellationToken token, Action checkAdmission)
+    {
+        ArgumentNullException.ThrowIfNull(checkAdmission);
+        token.ThrowIfCancellationRequested();
+        var gaps = new List<PartialAudioRecoveryGap>();
+        var (system, microphone) = PlanCapture(manifest, sessionRoot, gaps, token, () =>
+        {
+            token.ThrowIfCancellationRequested();
+            checkAdmission();
+        });
+        var ranges = BuildRanges(system.Concat(microphone), gaps);
+        if (ranges.Count == 0) throw new InvalidDataException("No readable capture audio is available to split.");
+        var samplesPerPart = Samples(TimeSpan.FromMinutes(30));
+        long samples = 0, parts = 0;
+        foreach (var (start, end) in ranges)
+        {
+            token.ThrowIfCancellationRequested();
+            checkAdmission();
+            var length = checked(end - start);
+            if (length <= 0) throw new InvalidDataException("The capture timeline is invalid.");
+            samples = checked(samples + length);
+            parts = checked(parts + 1 + (length - 1) / samplesPerPart);
+        }
+        // Reserve substantially more than the WAV header for every part.
+        return checked(samples * sizeof(short) + parts * 4096L);
+    }
+
     internal static IEnumerable<Part> WriteParts(MeetingSessionManifest manifest, string sessionRoot, string stagingRoot,
         TimeSpan partDuration, CancellationToken token, List<PartialAudioRecoveryGap>? gaps = null)
     {
@@ -35,6 +67,66 @@ internal static class BoundedCaptureAudioWriter
             throw new ArgumentOutOfRangeException(nameof(partDuration));
 
         var (system, microphone) = PlanCapture(manifest, sessionRoot, gaps, token, token.ThrowIfCancellationRequested);
+        foreach (var part in WriteCore(system, microphone, stagingRoot, samplesPerPart, token, gaps, () => { }, null, null, null, null, null, null))
+            yield return part;
+    }
+
+    // The caller owns the lease and must keep it through transcription and
+    // protected publication. This method does not remove any source audio.
+    internal static IEnumerable<Part> WritePlannedParts(MeetingSessionManifest manifest, CaptureAudioInputLease lease,
+        Guid generation, string stagingRoot, TimeSpan partDuration, CancellationToken token, List<PartialAudioRecoveryGap> gaps,
+        Action checkStorage, Func<int, string, TimeSpan, TimeSpan, string?>? reusePart = null)
+    {
+        ArgumentNullException.ThrowIfNull(lease);
+        ArgumentNullException.ThrowIfNull(gaps);
+        ArgumentNullException.ThrowIfNull(checkStorage);
+        if (generation == Guid.Empty || partDuration <= TimeSpan.Zero || partDuration > TimeSpan.FromHours(3))
+            throw new ArgumentOutOfRangeException(nameof(partDuration));
+        var samplesPerPart = Samples(partDuration);
+        if (samplesPerPart == 0) throw new ArgumentOutOfRangeException(nameof(partDuration));
+        void CheckStorage()
+        {
+            token.ThrowIfCancellationRequested();
+            checkStorage();
+        }
+        void Check()
+        {
+            CheckStorage();
+            if (!lease.IsCurrent()) throw new IOException("Capture input metadata changed during recovery.");
+        }
+        Check();
+        var plan = CaptureGapTimelineReader.Read(lease, manifest, CheckStorage, token);
+        var inputRevision = lease.ComputeRevision(manifest);
+        var system = new List<Chunk>();
+        var microphone = new List<Chunk>();
+        foreach (var span in plan.Spans)
+        {
+            token.ThrowIfCancellationRequested();
+            var paths = span.Track == CaptureGapTimeline.Track.System ? manifest.RawChunkPaths : manifest.MicrophoneChunkPaths;
+            if (span.Index < 0 || span.Index >= paths.Count || span.InputOffset < TimeSpan.Zero)
+                throw new InvalidDataException("Capture plan does not match its source tracks.");
+            var start = Samples(span.Start);
+            var length = Samples(span.Duration);
+            var offset = Samples(span.InputOffset);
+            if (start < 0 || length <= 0 || offset < 0) throw new InvalidDataException("Capture span is invalid.");
+            var chunk = new Chunk(paths[span.Index], start, checked(start + length), offset);
+            (span.Track == CaptureGapTimeline.Track.System ? system : microphone).Add(chunk);
+        }
+        foreach (var gap in plan.Gaps)
+            gaps.Add(new PartialAudioRecoveryGap(gap.Track == CaptureGapTimeline.Track.System ? "system audio" : "microphone",
+                gaps.Count, gap.Start, gap.End));
+        Check();
+        foreach (var part in WriteCore(system, microphone, stagingRoot, samplesPerPart, token, gaps, Check,
+                     lease.SessionRoot, generation, manifest.SessionId, inputRevision, reusePart, lease))
+            yield return part;
+    }
+
+    private static IEnumerable<Part> WriteCore(List<Chunk> system, List<Chunk> microphone, string stagingRoot,
+        long samplesPerPart, CancellationToken token, List<PartialAudioRecoveryGap>? gaps, Action checkStorage,
+        string? sessionRoot, Guid? generation, string? sessionId, string? inputRevision,
+        Func<int, string, TimeSpan, TimeSpan, string?>? reusePart, CaptureAudioInputLease? comparisonInputs)
+    {
+        checkStorage();
         var end = Math.Max(system.LastOrDefault()?.End ?? 0, microphone.LastOrDefault()?.End ?? 0);
         if (end == 0)
             throw new InvalidDataException("No readable capture audio is available to split.");
@@ -50,37 +142,139 @@ internal static class BoundedCaptureAudioWriter
             var position = range.Start;
             while (position < range.End)
             {
+                checkStorage();
                 var start = position;
                 var limit = Math.Min(range.End, start + samplesPerPart);
-                var path = Path.Combine(stagingRoot, $"part-{++index:0000}.wav");
-                var temporary = path + $".{Guid.NewGuid():N}.tmp";
-                try
+                var partIndex = ++index;
+                var path = Path.Combine(stagingRoot, $"part-{partIndex:0000}.wav");
+                var retainedIdentity = reusePart?.Invoke(partIndex, path, Duration(start), Duration(limit - start));
+                string identity;
                 {
-                    using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                    using (var wave = new WaveFileWriter(stream, OutputFormat))
+                    using var output = PartOutput.Create(path, partIndex, sessionRoot, generation, sessionId, inputRevision,
+                        retainedIdentity, checkStorage, token);
+                    using (var wave = new WaveFileWriter(new LeaveOpenStream(output.Content), OutputFormat))
                     {
+                        var sinceCheck = 0;
                         while (position < limit)
                         {
                             token.ThrowIfCancellationRequested();
+                            if (sinceCheck >= 8 * 1024 * 1024) { checkStorage(); sinceCheck = 0; }
                             var count = (int)Math.Min(systemBuffer.Length, limit - position);
                             systemReader.Read(position, systemBuffer, count);
                             micReader.Read(position, micBuffer, count);
                             for (var i = 0; i < count; i++)
                                 systemBuffer[i] = Math.Clamp(systemBuffer[i] + micBuffer[i], -1f, 1f);
                             wave.WriteSamples(systemBuffer, 0, count);
+                            sinceCheck += count * sizeof(short);
                             position += count;
                         }
                     }
-                    token.ThrowIfCancellationRequested();
-                    File.Move(temporary, path);
+                    output.Commit(checkStorage, token);
+                    identity = output.Identity;
                 }
-                finally
-                {
-                    File.Delete(temporary);
-                }
-                yield return new Part(path, Duration(start), Duration(position - start));
+                yield return new Part(path, Duration(start), Duration(position - start), identity, retainedIdentity is not null,
+                    retainedIdentity is null ? null : comparisonInputs);
             }
         }
+    }
+
+    private sealed class PartOutput : IDisposable
+    {
+        private readonly FileStream? _legacy;
+        private readonly CaptureOwnedPartWrite? _owned;
+        private readonly CaptureAudioInputLease? _retainedLease;
+        private readonly FileStream? _retained;
+        private readonly CapturePartComparisonStream? _comparison;
+        private readonly string? _retainedIdentity;
+        private readonly string _destination;
+        private bool _committed;
+
+        private PartOutput(FileStream? legacy, CaptureOwnedPartWrite? owned, string destination,
+            CaptureAudioInputLease? retainedLease = null, FileStream? retained = null,
+            CapturePartComparisonStream? comparison = null, string? retainedIdentity = null)
+        { _legacy = legacy; _owned = owned; _destination = destination; _retainedLease = retainedLease;
+            _retained = retained; _comparison = comparison; _retainedIdentity = retainedIdentity; }
+
+        internal Stream Content => _comparison ?? _owned?.Content ?? _legacy!;
+        internal string Identity => _retainedIdentity ?? _owned?.Identity ?? ImportedOwnedRestage.GetIdentity(_legacy!.SafeFileHandle);
+
+        internal static PartOutput Create(string path, int index, string? sessionRoot, Guid? generation, string? sessionId, string? inputRevision,
+            string? retainedIdentity, Action check, CancellationToken token)
+        {
+            if (retainedIdentity is not null)
+            {
+                if (generation is null || sessionRoot is null) throw new InvalidDataException("Retained capture ownership is unavailable.");
+                var lease = CaptureAudioInputLease.OpenStagedPart(sessionRoot, path, retainedIdentity, check, token);
+                try
+                {
+                    var retained = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    return new(null, null, path, lease, retained, new CapturePartComparisonStream(retained), retainedIdentity);
+                }
+                catch { lease.Dispose(); throw; }
+            }
+            if (generation is { } value)
+            {
+                if (sessionRoot is null || string.IsNullOrWhiteSpace(sessionId) || string.IsNullOrWhiteSpace(inputRevision))
+                    throw new InvalidDataException("Capture generation identity is unavailable.");
+                return new(null, CaptureOwnedPartWrite.Create(sessionRoot, Path.GetDirectoryName(path)!, value, sessionId,
+                    index, inputRevision, check, token, retainReceipt: true), path);
+            }
+            var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            return new(ImportedOwnedRestage.CreatePinnedTemporary(temporary), null, path);
+        }
+
+        internal void Commit(Action check, CancellationToken token)
+        {
+            if (_comparison is not null)
+            {
+                token.ThrowIfCancellationRequested();
+                check();
+                _comparison.Verify();
+                if (!_retainedLease!.IsCurrent()) throw new IOException("The retained recording part changed during comparison.");
+                _committed = true;
+                return;
+            }
+            if (_owned is not null) { _owned.Commit(check, token); _committed = true; return; }
+            _legacy!.Flush(true);
+            token.ThrowIfCancellationRequested();
+            check();
+            ImportedOwnedRestage.RenameHandle(_legacy.SafeFileHandle, _destination);
+            _committed = true;
+        }
+
+        public void Dispose()
+        {
+            if (_comparison is not null)
+            {
+                try { _comparison.Dispose(); }
+                finally { try { _retained!.Dispose(); } finally { _retainedLease!.Dispose(); } }
+                return;
+            }
+            if (_owned is not null) { _owned.Dispose(); return; }
+            if (_legacy is null) return;
+            try
+            {
+                if (!_committed)
+                    try { ImportedOwnedRestage.DeleteHandle(_legacy.SafeFileHandle); }
+                    catch (IOException) { /* Preserve an unretired owned temporary. */ }
+            }
+            finally { _legacy.Dispose(); }
+        }
+    }
+
+    private sealed class LeaveOpenStream(Stream inner) : Stream
+    {
+        public override bool CanRead => inner.CanRead;
+        public override bool CanSeek => inner.CanSeek;
+        public override bool CanWrite => inner.CanWrite;
+        public override long Length => inner.Length;
+        public override long Position { get => inner.Position; set => inner.Position = value; }
+        public override void Flush() => inner.Flush();
+        public override int Read(byte[] buffer, int offset, int count) => inner.Read(buffer, offset, count);
+        public override long Seek(long offset, SeekOrigin origin) => inner.Seek(offset, origin);
+        public override void SetLength(long value) => inner.SetLength(value);
+        public override void Write(byte[] buffer, int offset, int count) => inner.Write(buffer, offset, count);
+        protected override void Dispose(bool disposing) { }
     }
 
     internal static IReadOnlyList<PartialAudioRecoveryGap> InspectGaps(MeetingSessionManifest manifest, string sessionRoot,
@@ -253,6 +447,7 @@ internal static class BoundedCaptureAudioWriter
                 if (_samples is null)
                 {
                     _reader = new AudioFileReader(chunk.Path);
+                    if (chunk.InputOffset > 0) _reader.CurrentTime = Duration(chunk.InputOffset);
                     ISampleProvider input = _reader;
                     input = input.WaveFormat.Channels switch
                     {

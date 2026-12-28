@@ -232,6 +232,9 @@ public sealed class SessionManifestStore
         return 2;
     }
 
+    public MeetingSessionManifest PrepareForSave(MeetingSessionManifest manifest) =>
+        NormalizeManifest(_identitySnapshotService.EnsureForNormalSave(manifest));
+
     private async Task<MeetingSessionManifest> SaveAndReturnAsync(
         MeetingSessionManifest manifest,
         string manifestPath,
@@ -247,6 +250,9 @@ public sealed class SessionManifestStore
         var normalizedMicrophoneCaptureSegments = NormalizeMicrophoneCaptureSegments(manifest);
         return manifest with
         {
+            AutomaticStorageRecoveryAttemptCount = manifest.State == SessionState.Published ? 0 : manifest.AutomaticStorageRecoveryAttemptCount,
+            AutomaticStorageRecoveryFirstFailureAtUtc = manifest.State == SessionState.Published ? null : manifest.AutomaticStorageRecoveryFirstFailureAtUtc,
+            AutomaticStorageRecoveryGeneration = manifest.State == SessionState.Published ? null : manifest.AutomaticStorageRecoveryGeneration,
             LoopbackCaptureSegments = normalizedLoopbackCaptureSegments,
             RawChunkPaths = normalizedLoopbackCaptureSegments.SelectMany(segment => segment.ChunkPaths).ToArray(),
             MicrophoneCaptureSegments = normalizedMicrophoneCaptureSegments,

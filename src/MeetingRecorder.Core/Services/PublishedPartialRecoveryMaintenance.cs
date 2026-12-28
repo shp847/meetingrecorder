@@ -9,7 +9,7 @@ namespace MeetingRecorder.Core.Services;
 internal static class PublishedPartialRecoveryMaintenance
 {
     private const int AssessmentVersion = 1;
-    private const int MaxReceiptBytes = 1024 * 1024;
+    private const int MaxReceiptBytes = PartialAudioRecoveryProcessor.MaxRecoveryReceiptBytes;
     private const long MaxAudioBytesPerPass = 256L * 1024 * 1024;
     private static readonly TimeSpan TerminalReassessmentInterval = TimeSpan.FromDays(1);
     private enum Outcome { ClosedWithGaps, ReviewNeeded, WaitingForLocalCopy, ArtifactRestored }
@@ -289,7 +289,8 @@ internal static class PublishedPartialRecoveryMaintenance
 
     private static bool CanAssess(MeetingSessionManifest manifest) =>
         manifest.State == SessionState.Published && manifest.ImportedSourceAudio is null &&
-        manifest.PartialAudioRecovery is { Parts.Count: > 0, Gaps.Count: > 0 } &&
+        manifest.PartialAudioRecovery is { Parts.Count: > 0, Gaps: not null } coverage &&
+        (coverage.IsSegmentedCapture || coverage.Gaps.Count > 0) &&
         manifest.AutomaticModelRecoveryAttemptId is null &&
         manifest.AutomaticModelRecoveryRetryAfterUtc is null &&
         manifest.ProcessingOverrides is not ({ RecoverPartialAudio: true } or { ForceTranscription: true } or { ForceSpeakerLabeling: true }) &&
@@ -376,7 +377,9 @@ internal static class PublishedPartialRecoveryMaintenance
             try
             {
                 var current = BoundedCaptureAudioWriter.InspectGaps(manifest, sessionRoot, token, checkIdle);
-                if (coverage.Gaps.All(gap => current.Any(candidate => candidate == gap)) && !hasUnclassifiedWorkAudio)
+                if (coverage.Gaps.Count == 0 && current.Count == 0 && !hasUnclassifiedWorkAudio)
+                    return (Outcome.ClosedWithGaps, "Split recording copies were checked against the published recording.");
+                if (coverage.Gaps.Count > 0 && coverage.Gaps.All(gap => current.Any(candidate => candidate == gap)) && !hasUnclassifiedWorkAudio)
                     return (Outcome.ClosedWithGaps, "Original capture still has the documented gaps. New audio can reopen recovery.");
                 return (Outcome.ReviewNeeded, "The current capture and published coverage differ or an unverified work WAV remains.");
             }

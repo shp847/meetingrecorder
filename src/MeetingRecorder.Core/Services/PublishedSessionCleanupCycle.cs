@@ -18,6 +18,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
     private bool? _sessionPressure;
     private string? _lastImportedSession;
     private long? _lastImportedBytes;
+    private readonly Dictionary<string, string> _lastPartOwner = new(StringComparer.OrdinalIgnoreCase);
     private const int SessionOrderVersion = 3;
     private const int ManifestlessOrderVersion = 2;
     private const int ImportedOrderVersion = 1;
@@ -143,6 +144,7 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
             (availableFreeBytes?.Invoke(root) ?? new DriveInfo(Path.GetPathRoot(root)!).AvailableFreeSpace) < TranscriptFirstRetention.EarlyEvictionPressureBytes;
         if (!string.Equals(root, _workRoot, StringComparison.OrdinalIgnoreCase))
         {
+            _lastPartOwner.Clear();
             _workRoot = root;
             var cursor = ReadCursor(root);
             _lastSession = cursor is { SessionOrderVersion: SessionOrderVersion, LastSession: { } name,
@@ -308,6 +310,11 @@ internal sealed class PublishedSessionCleanupCycle(SessionManifestStore store)
                     if (retentionConfig is not null)
                     {
                         checks++;
+                        var partCleanup = await CapturePartOrphanMaintenance.RunAsync(store, root, manifestPath,
+                            _lastPartOwner.GetValueOrDefault(session), mayContinue, cancellationToken);
+                        if (partCleanup.Cursor is null) _lastPartOwner.Remove(session);
+                        else _lastPartOwner[session] = partCleanup.Cursor;
+                        if (partCleanup.Bytes > 0) { pruned++; bytes += partCleanup.Bytes; }
                         if (ImportedCloudHydrationIntent.Exists(session))
                         {
                             var cloudRecovery = await ImportedCloudHydrationRecovery.RecoverOrphanAsync(store, retentionConfig,

@@ -86,8 +86,10 @@ public sealed class BoundedCaptureAudioWriterTests
             var paths = new ArtifactPathBuilder();
             var stem = paths.BuildFileStem(manifest.Platform, start, manifest.DetectedTitle);
             var store = new SessionManifestStore(paths);
+            var retained = Path.Combine(work, "processing", "segmented-capture-stage", "user.md");
             var result = await PartialAudioRecoveryProcessor.ProcessAsync(manifest, path, stem, config,
-                store, new TestTranscriptionProvider(), new TranscriptRenderer(), new FilePublishService(), CancellationToken.None, splitCapture: true);
+                store, new TestTranscriptionProvider(onRun: () => File.WriteAllText(retained, "preserve transcript")),
+                new TranscriptRenderer(), new FilePublishService(), CancellationToken.None, splitCapture: true);
 
             var saved = await store.LoadAsync(path);
             Assert.True(saved.PartialAudioRecovery?.IsSegmentedCapture);
@@ -100,7 +102,7 @@ public sealed class BoundedCaptureAudioWriterTests
             Assert.Equal(2, segments.GetArrayLength());
             Assert.Equal("00:00:05", segments[1].GetProperty("start").GetString());
             Assert.Equal("00:00:06", segments[1].GetProperty("end").GetString());
-            Assert.False(Directory.Exists(Path.Combine(work, "processing", "segmented-capture-stage")));
+            Assert.Equal("preserve transcript", await File.ReadAllTextAsync(retained));
             Assert.True(File.Exists(first) && File.Exists(second));
             var row = Assert.Single(new MeetingOutputCatalogService(paths).ListMeetings(config.AudioOutputDir, config.TranscriptOutputDir, Path.Combine(root, "work")));
             Assert.True(row.IsSegmentedCapture);
@@ -109,7 +111,7 @@ public sealed class BoundedCaptureAudioWriterTests
     }
 
     [Fact]
-    public async Task InterruptedTranscriptionRemovesItsStageButRetainsTheSource()
+    public async Task InterruptedTranscriptionRetainsItsStageAndSource()
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -121,23 +123,27 @@ public sealed class BoundedCaptureAudioWriterTests
             var manifest = new MeetingSessionManifest { SessionId = "interrupted", StartedAtUtc = start,
                 EndedAtUtc = start.AddSeconds(1), RawChunkPaths = [audio] };
             var config = new AppConfig { AudioOutputDir = Path.Combine(root, "audio"), TranscriptOutputDir = Path.Combine(root, "text") };
+            var retained = Path.Combine(root, "processing", "segmented-capture-stage", "user.md");
             await Assert.ThrowsAsync<OperationCanceledException>(() => PartialAudioRecoveryProcessor.ProcessAsync(manifest,
                 Path.Combine(root, "manifest.json"), "interrupted", config, new SessionManifestStore(new ArtifactPathBuilder()),
-                new TestTranscriptionProvider(cancel: true), new TranscriptRenderer(), new FilePublishService(), CancellationToken.None, splitCapture: true));
+                new TestTranscriptionProvider(cancel: true, onRun: () => File.WriteAllText(retained, "preserve transcript")),
+                new TranscriptRenderer(), new FilePublishService(), CancellationToken.None, splitCapture: true));
             Assert.True(File.Exists(audio));
-            Assert.False(Directory.Exists(Path.Combine(root, "processing", "segmented-capture-stage")));
+            Assert.Equal("preserve transcript", await File.ReadAllTextAsync(retained));
             Assert.False(Directory.Exists(config.AudioOutputDir));
         }
         finally { Directory.Delete(root, recursive: true); }
     }
 
-    private sealed class TestTranscriptionProvider(bool cancel = false) : ITranscriptionProvider
+    private sealed class TestTranscriptionProvider(bool cancel = false, Action? onRun = null) : ITranscriptionProvider
     {
-        public Task<TranscriptionResult> TranscribeAsync(string audioPath, CancellationToken cancellationToken) =>
-            cancel ? throw new OperationCanceledException() :
-                Task.FromResult(new TranscriptionResult([
+        public Task<TranscriptionResult> TranscribeAsync(string audioPath, CancellationToken cancellationToken)
+        {
+            onRun?.Invoke();
+            return cancel ? throw new OperationCanceledException() : Task.FromResult(new TranscriptionResult([
                     new TranscriptSegment(TimeSpan.Zero, TimeSpan.FromSeconds(4), null, null, "Test utterance"),
                     new TranscriptSegment(TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(3), null, null, "Padding"),
                 ], "en", null));
+        }
     }
 }

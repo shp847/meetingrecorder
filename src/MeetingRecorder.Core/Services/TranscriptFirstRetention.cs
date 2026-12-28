@@ -54,7 +54,8 @@ internal static class TranscriptFirstRetention
 
         CheckAdmission();
         var manifest = await store.LoadAsync(manifestPath, token);
-        if (File.Exists(Path.Combine(sessionRoot, "keep-audio")) ||
+        if (!StorageRecoveryManifestGuard.IsSafeToRewrite(manifestPath, sessionRoot, manifest, token) ||
+            File.Exists(Path.Combine(sessionRoot, "keep-audio")) ||
             manifest.AutomaticModelRecoveryAttemptId is not null || manifest.AutomaticModelRecoveryRetryAfterUtc is not null ||
             manifest.ProcessingOverrides?.ProtectExistingPublishedArtifacts == true ||
             manifest.ProcessingOverrides is { ForceTranscription: true } or { ForceSpeakerLabeling: true } or { RecoverPartialAudio: true } ||
@@ -75,19 +76,24 @@ internal static class TranscriptFirstRetention
         var json = Path.GetFullPath(Path.Combine(sidecars, stem + ".json"));
         var ready = Path.GetFullPath(Path.Combine(sidecars, stem + ".ready"));
         var now = DateTimeOffset.UtcNow;
+        var failedReviewStart = manifest.TranscriptionStatus.UpdatedAtUtc;
+        if (manifest.AutomaticStorageRecoveryAttemptCount > 0 &&
+            manifest.ProcessingOverrides?.RequireNewPublishedArtifacts == true &&
+            manifest.AutomaticStorageRecoveryFirstFailureAtUtc is { } firstFailure &&
+            failedReviewStart <= now && firstFailure != default && firstFailure <= failedReviewStart)
+            failedReviewStart = firstFailure;
 
         if (manifest.State == SessionState.Failed && manifest.ImportedSourceAudio is null &&
             manifest.FailedAudioExpiredAtUtc is null && manifest.TranscriptionStatus.State == StageExecutionState.Failed &&
             manifest.TranscriptionBlockReason is null && manifest.PartialAudioRecovery is null &&
-            terminalFailure(manifest) && HasExpired(manifest.TranscriptionStatus.UpdatedAtUtc, now, 60) &&
+            terminalFailure(manifest) && HasExpired(failedReviewStart, now, 60) &&
             (availableFreeBytes?.Invoke(sessionRoot) ?? new DriveInfo(Path.GetPathRoot(sessionRoot)!).AvailableFreeSpace) < LowSpaceBytes &&
             !ProtectedPublicationTransaction.Exists(manifestPath) &&
-            !File.Exists(Path.Combine(sessionRoot, "processing", "partial-recovery-transaction.json")) &&
-            !File.Exists(Path.Combine(sessionRoot, "processing", "segmented-capture-transaction.json")) &&
+            !PartialAudioRecoveryProcessor.HasRetainedRecoveryEvidence(sessionRoot) &&
             !File.Exists(audio) && !File.Exists(markdown) && !File.Exists(json) && !File.Exists(ready))
         {
             return await RemoveWorkAudioAsync(store, manifest, manifestPath, stem, now,
-                manifest.TranscriptionStatus.UpdatedAtUtc, null, CheckAdmission, token);
+                failedReviewStart, null, CheckAdmission, token);
         }
         if (manifest.State != SessionState.Published || string.IsNullOrWhiteSpace(manifest.SessionId) ||
             !await HasVerifiedTranscriptAsync(markdown, json, ready, manifest.SessionId, token))

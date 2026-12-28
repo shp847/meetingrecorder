@@ -285,6 +285,22 @@ internal static class ImportedOwnedRestage
         catch { handle.Dispose(); throw; }
     }
 
+    // A generated audio part stays pinned until its own handle is either
+    // renamed or retired. Other processes cannot replace it by path in between.
+    internal static FileStream CreatePinnedTemporary(string path)
+    {
+        var handle = CreateFile(ToExtendedPath(path), Read | Write | Delete | Attributes, (uint)FileShare.Read,
+            IntPtr.Zero, 1, Normal | OpenReparsePoint | WriteThrough, IntPtr.Zero);
+        if (handle.IsInvalid)
+        {
+            var error = Marshal.GetLastWin32Error();
+            handle.Dispose();
+            throw new IOException("Could not create a protected temporary file.", new Win32Exception(error));
+        }
+        try { _ = GetIdentity(handle); return new FileStream(handle, FileAccess.ReadWrite, 4096, false); }
+        catch { handle.Dispose(); throw; }
+    }
+
     internal static void DeleteHandle(SafeFileHandle handle)
     {
         byte delete = 1;

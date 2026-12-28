@@ -236,11 +236,51 @@ public sealed class TranscriptFirstRetentionTests
     }
 
     [Theory]
-    [InlineData(59, true, true, false)]
-    [InlineData(61, false, true, false)]
-    [InlineData(61, true, false, false)]
-    [InlineData(61, true, true, true)]
-    public async Task OldFailedAudioRequiresBothTerminalQueueEvidenceAndLowSpace(int age, bool terminal, bool lowSpace, bool shouldExpire)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnknownManifestDataDefersFailedAudioExpiry(bool nested)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        var raw = Path.Combine(root, "session", "raw");
+        Directory.CreateDirectory(raw);
+        try
+        {
+            var wav = Path.Combine(raw, "capture.wav");
+            await File.WriteAllBytesAsync(wav, [1, 2, 3]);
+            File.SetCreationTimeUtc(wav, DateTime.UtcNow.AddDays(-100));
+            File.SetLastWriteTimeUtc(wav, DateTime.UtcNow.AddDays(-100));
+            var failedAt = DateTimeOffset.UtcNow.AddDays(-61);
+            var path = Path.Combine(root, "session", "manifest.json");
+            var store = new SessionManifestStore(new ArtifactPathBuilder());
+            await store.SaveAsync(new MeetingSessionManifest { SessionId = "unknown-retention", StartedAtUtc = failedAt,
+                State = SessionState.Failed, RawChunkPaths = [wav], ProcessingOverrides = new MeetingProcessingOverrides(null, null),
+                TranscriptionStatus = new("transcription", StageExecutionState.Failed, failedAt, "Failed") }, path);
+            var json = System.Text.Json.Nodes.JsonNode.Parse(await File.ReadAllTextAsync(path))!;
+            if (nested) json["processingOverrides"]!["futureField"] = "keep";
+            else json["futureField"] = "keep";
+            var edited = json.ToJsonString();
+            await File.WriteAllTextAsync(path, edited);
+            var config = new AppConfig { AudioOutputDir = Path.Combine(root, "audio"), TranscriptOutputDir = Path.Combine(root, "text") };
+            var result = await TranscriptFirstRetention.RunAsync(store, path, config, () => true, _ => true,
+                CancellationToken.None, availableFreeBytes: _ => 0);
+            Assert.Equal(0, result.BytesReclaimed);
+            Assert.Equal(new byte[] { 1, 2, 3 }, await File.ReadAllBytesAsync(wav));
+            Assert.Equal(edited, await File.ReadAllTextAsync(path));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData(59, true, true, false, 0, false)]
+    [InlineData(61, false, true, false, 0, false)]
+    [InlineData(61, true, false, false, 0, false)]
+    [InlineData(61, true, true, false, 0, true)]
+    [InlineData(1, true, true, true, 61, true)]
+    [InlineData(1, true, true, true, 59, false)]
+    [InlineData(1, true, true, false, 61, false)]
+    [InlineData(-1, true, true, true, 61, false)]
+    public async Task OldFailedAudioRequiresBothTerminalQueueEvidenceAndLowSpace(int age, bool terminal, bool lowSpace,
+        bool requireNew, int firstFailureAge, bool shouldExpire)
     {
         var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
         var raw = Path.Combine(root, "session", "raw");
@@ -259,6 +299,9 @@ public sealed class TranscriptFirstRetentionTests
             await store.SaveAsync(new MeetingSessionManifest
             {
                 SessionId = "retention-test", StartedAtUtc = failure, State = SessionState.Failed,
+                ProcessingOverrides = requireNew ? new MeetingProcessingOverrides(null, null, RequireNewPublishedArtifacts: true) : null,
+                AutomaticStorageRecoveryAttemptCount = firstFailureAge > 0 ? 1 : 0,
+                AutomaticStorageRecoveryFirstFailureAtUtc = firstFailureAge > 0 ? DateTimeOffset.UtcNow.AddDays(-firstFailureAge) : null,
                 RawChunkPaths = [wav], TranscriptionStatus = new("transcription", StageExecutionState.Failed, failure, "Failed"),
             }, manifestPath);
             var config = new AppConfig { AudioOutputDir = Path.Combine(root, "audio"), TranscriptOutputDir = Path.Combine(root, "transcript") };

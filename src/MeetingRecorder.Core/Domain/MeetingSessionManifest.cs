@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace MeetingRecorder.Core.Domain;
 
 public sealed record MeetingSessionManifest
@@ -89,6 +91,15 @@ public sealed record MeetingSessionManifest
     public int? AutomaticModelRecoveryOwnershipVersion { get; init; }
 
     public int AutomaticModelRecoveryAttemptCount { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int AutomaticStorageRecoveryAttemptCount { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public DateTimeOffset? AutomaticStorageRecoveryFirstFailureAtUtc { get; init; }
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? AutomaticStorageRecoveryGeneration { get; init; }
 
     public DateTimeOffset? AutomaticModelRecoveryRetryAfterUtc { get; init; }
 

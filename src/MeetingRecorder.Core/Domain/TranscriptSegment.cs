@@ -66,6 +66,9 @@ public sealed record TranscriptSegment
     [JsonIgnore]
     public int SourceTextOffset { get; init; }
 
+    [JsonIgnore]
+    public bool HasReliableTiming { get; init; } = true;
+
     public TranscriptSegment(TimeSpan Start, TimeSpan End, string? SpeakerLabel, string Text)
         : this(Start, End, null, SpeakerLabel, Text)
     {

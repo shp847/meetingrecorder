@@ -2,11 +2,12 @@ using MeetingRecorder.Core.Domain;
 using MeetingRecorder.Core.Processing;
 using MeetingRecorder.Core.Services;
 using NAudio.Wave;
+using NAudio.Wave.SampleProviders;
 using Whisper.net;
 
 namespace MeetingRecorder.ProcessingWorker;
 
-internal sealed class WhisperNetTranscriptionProvider : ITranscriptionProvider
+internal sealed class WhisperNetTranscriptionProvider : IProfileBoundTranscriptionProvider, IBoundedPcmTranscriptionProvider
 {
     private const string AutoLanguage = "auto";
     private const string EnglishLanguage = "en";
@@ -22,6 +23,11 @@ internal sealed class WhisperNetTranscriptionProvider : ITranscriptionProvider
     private readonly WhisperModelService _modelService;
     private readonly TranscriptionAudioPreparer _audioPreparer;
 
+    public string ProviderId => "whisper-net";
+    public string ModelPath => _modelPath;
+    public string WorkerAssemblyPath => typeof(WhisperNetTranscriptionProvider).Assembly.Location;
+    public string LanguagePolicy => "auto-with-english-fallback-v1";
+
     public WhisperNetTranscriptionProvider(string modelPath, int threadCount, FileLogWriter logger)
     {
         _modelPath = modelPath;
@@ -31,7 +37,13 @@ internal sealed class WhisperNetTranscriptionProvider : ITranscriptionProvider
         _audioPreparer = new TranscriptionAudioPreparer();
     }
 
-    public async Task<TranscriptionResult> TranscribeAsync(string audioPath, CancellationToken cancellationToken)
+    public Task<TranscriptionResult> TranscribeAsync(string audioPath, CancellationToken cancellationToken) =>
+        TranscribeCoreAsync(audioPath, useBoundedMemory: false, cancellationToken);
+
+    public Task<TranscriptionResult> TranscribePcmPartAsync(string audioPath, CancellationToken cancellationToken) =>
+        TranscribeCoreAsync(audioPath, useBoundedMemory: true, cancellationToken);
+
+    private async Task<TranscriptionResult> TranscribeCoreAsync(string audioPath, bool useBoundedMemory, CancellationToken cancellationToken)
     {
         await EnsureModelAsync(cancellationToken);
 
@@ -39,22 +51,29 @@ internal sealed class WhisperNetTranscriptionProvider : ITranscriptionProvider
         var modelLength = File.Exists(_modelPath) ? new FileInfo(_modelPath).Length : 0L;
         _logger.Log($"Starting transcription for '{audioPath}'. AudioBytes={audioLength}. ModelPath='{_modelPath}'. ModelBytes={modelLength}.");
 
-        var preparedAudioPath = BuildPreparedAudioPath(audioPath);
+        var preparedAudioPath = useBoundedMemory ? null : BuildPreparedAudioPath(audioPath);
+        MemoryStream? preparedMemory = null;
         try
         {
-            await _audioPreparer.PrepareAsync(audioPath, preparedAudioPath, cancellationToken);
-            var preparedAudioLength = File.Exists(preparedAudioPath) ? new FileInfo(preparedAudioPath).Length : 0L;
+            if (useBoundedMemory)
+                preparedMemory = _audioPreparer.PreparePcm16PartInMemory(audioPath, 64 * 1024 * 1024, cancellationToken);
+            else
+                await _audioPreparer.PrepareAsync(audioPath, preparedAudioPath!, cancellationToken);
+            var preparedAudioLength = preparedMemory?.Length ?? new FileInfo(preparedAudioPath!).Length;
             _logger.Log(
-                $"Prepared transcription audio at '{preparedAudioPath}'. " +
+                $"Prepared transcription audio at '{preparedAudioPath ?? "<memory>"}'. " +
                 $"Format=PCM {TranscriptionAudioPreparer.WhisperBitsPerSample}-bit, " +
                 $"{TranscriptionAudioPreparer.WhisperSampleRate}Hz, {TranscriptionAudioPreparer.WhisperChannelCount} channel(s). " +
                 $"Bytes={preparedAudioLength}.");
 
             using var whisperFactory = WhisperFactory.FromPath(_modelPath);
-            var audioActivity = AnalyzeAudioActivity(preparedAudioPath);
+            Stream OpenPrepared() => preparedMemory is null
+                ? File.OpenRead(preparedAudioPath!)
+                : new MemoryStream(preparedMemory.GetBuffer(), 0, checked((int)preparedMemory.Length), writable: false);
+            var audioActivity = preparedMemory is null ? AnalyzeAudioActivity(preparedAudioPath!) : AnalyzeAudioActivity(OpenPrepared());
             var segments = await TranscribePreparedAudioAsync(
                 whisperFactory,
-                preparedAudioPath,
+                OpenPrepared,
                 AutoLanguage,
                 cancellationToken);
 
@@ -69,7 +88,7 @@ internal sealed class WhisperNetTranscriptionProvider : ITranscriptionProvider
                     "Retrying with English language hint.");
                 var englishSegments = await TranscribePreparedAudioAsync(
                     whisperFactory,
-                    preparedAudioPath,
+                    OpenPrepared,
                     EnglishLanguage,
                     cancellationToken);
                 if (IsMeaningfullyRicher(englishSegments, segments))
@@ -96,7 +115,8 @@ internal sealed class WhisperNetTranscriptionProvider : ITranscriptionProvider
         }
         finally
         {
-            if (File.Exists(preparedAudioPath))
+            preparedMemory?.Dispose();
+            if (preparedAudioPath is not null && File.Exists(preparedAudioPath))
             {
                 File.Delete(preparedAudioPath);
             }
@@ -113,7 +133,7 @@ internal sealed class WhisperNetTranscriptionProvider : ITranscriptionProvider
 
     private async Task<IReadOnlyList<TranscriptSegment>> TranscribePreparedAudioAsync(
         WhisperFactory whisperFactory,
-        string preparedAudioPath,
+        Func<Stream> openPrepared,
         string language,
         CancellationToken cancellationToken)
     {
@@ -123,7 +143,7 @@ internal sealed class WhisperNetTranscriptionProvider : ITranscriptionProvider
             .WithThreads(_threadCount)
             .Build();
 
-        await using var audioStream = File.OpenRead(preparedAudioPath);
+        await using var audioStream = openPrepared();
         var segments = new List<TranscriptSegment>();
         await foreach (var result in processor.ProcessAsync(audioStream).WithCancellation(cancellationToken))
         {
@@ -168,9 +188,20 @@ internal sealed class WhisperNetTranscriptionProvider : ITranscriptionProvider
         return segments.Sum(segment => string.IsNullOrWhiteSpace(segment.Text) ? 0 : segment.Text.Length);
     }
 
-    private static AudioActivitySummary AnalyzeAudioActivity(string preparedAudioPath)
+    internal static AudioActivitySummary AnalyzeAudioActivity(string preparedAudioPath)
     {
         using var reader = new AudioFileReader(preparedAudioPath);
+        return AnalyzeAudioActivity(reader, reader.TotalTime);
+    }
+
+    internal static AudioActivitySummary AnalyzeAudioActivity(Stream preparedAudio)
+    {
+        using var reader = new WaveFileReader(preparedAudio);
+        return AnalyzeAudioActivity(new Pcm16BitToSampleProvider(reader), reader.TotalTime);
+    }
+
+    private static AudioActivitySummary AnalyzeAudioActivity(ISampleProvider reader, TimeSpan duration)
+    {
         var buffer = new float[reader.WaveFormat.SampleRate * reader.WaveFormat.Channels];
         long activeSamples = 0;
         long totalSamples = 0;
@@ -190,10 +221,10 @@ internal sealed class WhisperNetTranscriptionProvider : ITranscriptionProvider
         var activeRatio = totalSamples == 0
             ? 0d
             : activeSamples / (double)totalSamples;
-        return new AudioActivitySummary(reader.TotalTime, activeRatio);
+        return new AudioActivitySummary(duration, activeRatio);
     }
 
-    private sealed record AudioActivitySummary(TimeSpan Duration, double ActiveRatio);
+    internal sealed record AudioActivitySummary(TimeSpan Duration, double ActiveRatio);
 
     private async Task EnsureModelAsync(CancellationToken cancellationToken)
     {
