@@ -170,12 +170,24 @@ internal static class ImportedWorkRetentionCleanup
         void CheckProof()
         {
             Check();
-            if (!source.IsStillSynced() || cloudExecution is null && !isLocalSource(sourcePath) ||
-                cloudExecution is not null && (!cloudExecution.IsHeld || source is not ICloudHydrationSource cloud || !cloud.IsCurrentlyUnpinned ||
-                    !cloudUnmetered() || Free(config.WorkDir) < TranscriptFirstRetention.PressureEvictionBytes ||
-                    Free(sourcePath) < TranscriptFirstRetention.PressureEvictionBytes ||
-                    durableSourceTranscript?.IsStillDurable() != true || !legacyProjection && durableImportTranscript?.IsStillDurable() != true))
+            void Reject(string reason)
+            {
+                checkpoint?.Invoke("proof-" + reason);
                 throw new IOException("Retained source changed during import verification.");
+            }
+            if (!source.IsStillSynced()) Reject("source-sync");
+            if (cloudExecution is null)
+            {
+                if (!isLocalSource(sourcePath)) Reject("source-local");
+                return;
+            }
+            if (!cloudExecution.IsHeld) Reject("execution");
+            if (source is not ICloudHydrationSource cloud || !cloud.IsCurrentlyUnpinned) Reject("source-pin");
+            if (!cloudUnmetered()) Reject("network");
+            if (Free(config.WorkDir) < TranscriptFirstRetention.PressureEvictionBytes) Reject("work-space");
+            if (Free(sourcePath) < TranscriptFirstRetention.PressureEvictionBytes) Reject("source-space");
+            if (durableSourceTranscript?.IsStillDurable() != true) Reject("source-transcript");
+            if (!legacyProjection && durableImportTranscript?.IsStillDurable() != true) Reject("import-transcript");
         }
         CheckProof();
         checkpoint?.Invoke("source-open");

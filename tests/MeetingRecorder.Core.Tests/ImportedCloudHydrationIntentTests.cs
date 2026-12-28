@@ -474,10 +474,12 @@ public sealed class ImportedCloudHydrationIntentTests
         var catalog = await fixture.CreateCatalogAsync();
         Assert.Equal(ImportedCloudHydrationAdmission.Outcome.Ready, await fixture.AdmitAsync(catalog));
         var online = true;
+        string? failurePhase = null;
         await using var execution = await ImportedCloudHydrationExecution.OpenAsync(fixture.Config, fixture.ImportManifest, CancellationToken.None);
         Assert.NotNull(execution);
         await Assert.ThrowsAsync<IOException>(() => fixture.CompareAsync(catalog, execution!, () => online,
-            point => { if (point == "receipt") online = false; }));
+            point => { if (point == "receipt") online = false; if (point.StartsWith("proof-")) failurePhase = point; }));
+        Assert.Equal("proof-network", failurePhase);
         Assert.True(File.Exists(fixture.Stage));
         Assert.True(File.Exists(fixture.Source));
         Assert.True(File.Exists(fixture.GatePath));
