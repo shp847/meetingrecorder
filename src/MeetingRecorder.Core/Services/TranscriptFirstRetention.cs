@@ -10,7 +10,7 @@ internal static class TranscriptFirstRetention
     // Preserve the 20 GiB recovery reserve while requesting safe local
     // OneDrive eviction early enough for the sync client to act.
     internal const long PressureEvictionBytes = 20L * 1024 * 1024 * 1024;
-    internal const long EarlyEvictionPressureBytes = 40L * 1024 * 1024 * 1024;
+    internal const long EarlyEvictionPressureBytes = 48L * 1024 * 1024 * 1024;
     // Windows can mark partially present files for recall without setting Offline.
     private const FileAttributes RecallOnOpen = (FileAttributes)0x00040000;
     private const FileAttributes RecallOnDataAccess = (FileAttributes)0x00400000;

@@ -8,6 +8,26 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class TranscriptFirstRetentionTests
 {
     [Theory]
+    [InlineData(43218196582L, true)] // Approximately 40.25 GiB free.
+    [InlineData(51539607551L, true)] // One byte below 48 GiB.
+    [InlineData(51539607552L, false)]
+    public void PressureEvictionUsesTheRecordingDriveBoundary(long freeBytes, bool expected)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "MeetingRecorderTests", Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var audio = Path.Combine(root, "synthetic.wav");
+            File.WriteAllBytes(audio, [1]);
+            var now = DateTimeOffset.UtcNow;
+            File.SetLastWriteTimeUtc(audio, now.AddDays(-31).UtcDateTime);
+            Assert.Equal(expected, TranscriptFirstRetention.EligibleForPressureEviction(now.AddDays(-31), now,
+                [audio], _ => freeBytes));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Theory]
     [InlineData(false, true, false, false, true)]
     [InlineData(true, true, false, false, true)]
     [InlineData(false, false, false, false, false)]
@@ -53,7 +73,7 @@ public sealed class TranscriptFirstRetentionTests
                 requested++;
                 return Task.FromResult(1);
             }
-            long Free(string _) => lowSpace ? 30L * 1024 * 1024 * 1024 : 40L * 1024 * 1024 * 1024;
+            long Free(string _) => lowSpace ? 40L * 1024 * 1024 * 1024 : 48L * 1024 * 1024 * 1024;
             PublishedSessionWorkCleanupResult result;
             if (manifestless)
             {
