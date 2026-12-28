@@ -22,6 +22,7 @@ internal sealed class CloudOfflineSourceLease : ICloudHydrationSource
     bool ICloudEvidenceGuard.IsStillSynced() => IsStillSynced();
     long ICloudHydrationSource.LastWriteUtcTicks => LastWriteUtcTicks;
     bool ICloudHydrationSource.IsCurrentlyUnpinned => CurrentPinState() == PinState.Unpinned;
+    bool ICloudHydrationSource.IsCurrentlyUnpinnedOrUnspecified => CurrentPinState() is PinState.Unpinned or PinState.Unspecified;
     bool ICloudHydrationSource.TryGetAllocatedBytes(out long bytes) => TryGetAllocatedBytes(out bytes);
 
     private CloudOfflineSourceLease(SafeFileHandle handle, CloudProtectedDirectoryChain parents, FileInfoNative initial, bool wasUnpinned)

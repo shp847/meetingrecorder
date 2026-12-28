@@ -19,5 +19,6 @@ internal interface ICloudHydrationSource : ICloudEvidenceGuard
 {
     long LastWriteUtcTicks { get; }
     bool IsCurrentlyUnpinned { get; }
+    bool IsCurrentlyUnpinnedOrUnspecified { get; }
     bool TryGetAllocatedBytes(out long bytes);
 }

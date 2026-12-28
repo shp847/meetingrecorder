@@ -182,7 +182,10 @@ internal static class ImportedWorkRetentionCleanup
                 return;
             }
             if (!cloudExecution.IsHeld) Reject("execution");
-            if (source is not ICloudHydrationSource cloud || !cloud.IsCurrentlyUnpinned) Reject("source-pin");
+            // Reading an online-only OneDrive file can clear its unpinned flag.
+            // The durable intent records the initial unpin and restores it after
+            // this lease ends; a later pin or unreadable state still stops proof.
+            if (source is not ICloudHydrationSource cloud || !cloud.IsCurrentlyUnpinnedOrUnspecified) Reject("source-pin");
             if (!cloudUnmetered()) Reject("network");
             if (Free(config.WorkDir) < TranscriptFirstRetention.PressureEvictionBytes) Reject("work-space");
             if (Free(sourcePath) < TranscriptFirstRetention.PressureEvictionBytes) Reject("source-space");

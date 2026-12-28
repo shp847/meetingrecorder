@@ -486,8 +486,30 @@ public sealed class ImportedCloudHydrationIntentTests
         Assert.True(File.Exists(fixture.IntentPath));
     }
 
+    [Fact]
+    public async Task CloudComparisonContinuesWhenHydrationClearsUnpinnedFlag()
+    {
+        using var fixture = new Fixture();
+        using var app = AppDataPaths.PushTestAppRoot(fixture.AppRoot);
+        await fixture.CreateAsync();
+        var catalog = await fixture.CreateCatalogAsync();
+        Assert.Equal(ImportedCloudHydrationAdmission.Outcome.Ready, await fixture.AdmitAsync(catalog));
+        var unspecified = false;
+        await using var execution = await ImportedCloudHydrationExecution.OpenAsync(fixture.Config, fixture.ImportManifest, CancellationToken.None);
+        Assert.NotNull(execution);
+        Assert.True(await fixture.CompareAsync(catalog, execution!, checkpoint: point =>
+        {
+            if (point == "comparison") unspecified = true;
+        }, unspecified: () => unspecified) > 0);
+        Assert.False(File.Exists(fixture.Stage));
+        Assert.True(File.Exists(fixture.Source));
+        Assert.True(File.Exists(fixture.IntentPath));
+        Assert.True(File.Exists(fixture.GatePath));
+    }
+
     [Theory]
     [InlineData("pin")]
+    [InlineData("unavailable")]
     [InlineData("reserve")]
     [InlineData("hold")]
     public async Task CloudComparisonRechecksSafetyImmediatelyBeforeDeletion(string change)
@@ -498,14 +520,17 @@ public sealed class ImportedCloudHydrationIntentTests
         var catalog = await fixture.CreateCatalogAsync();
         Assert.Equal(ImportedCloudHydrationAdmission.Outcome.Ready, await fixture.AdmitAsync(catalog));
         var changed = false;
+        var unspecified = false;
         await using var execution = await ImportedCloudHydrationExecution.OpenAsync(fixture.Config, fixture.ImportManifest, CancellationToken.None);
         Assert.NotNull(execution);
         await Assert.ThrowsAsync<IOException>(() => fixture.CompareAsync(catalog, execution!, checkpoint: point =>
         {
+            if (point == "comparison") unspecified = true;
             if (point != "receipt") return;
             changed = true;
             if (change == "hold") File.WriteAllText(Path.Combine(fixture.ImportRoot, "keep-audio"), "hold");
-        }, pinned: () => changed && change == "pin", free: () => changed && change == "reserve" ? 0 : long.MaxValue));
+        }, pinned: () => changed && change == "pin", free: () => changed && change == "reserve" ? 0 : long.MaxValue,
+            unspecified: () => unspecified, unavailable: () => changed && change == "unavailable"));
         Assert.True(File.Exists(fixture.Stage));
         Assert.True(File.Exists(fixture.Source));
         Assert.True(File.Exists(fixture.GatePath));
@@ -626,13 +651,15 @@ public sealed class ImportedCloudHydrationIntentTests
         Assert.True(File.Exists(fixture.Source));
     }
 
-    private sealed class FakeSource(string identity, long lastWrite, bool pinned, Func<bool>? laterPin = null) : ICloudHydrationSource
+    private sealed class FakeSource(string identity, long lastWrite, bool pinned, Func<bool>? laterPin = null,
+        Func<bool>? unspecified = null, Func<bool>? unavailable = null) : ICloudHydrationSource
     {
         public string Identity => identity;
         public long Length => 100_000;
         public long LastWriteUtcTicks => lastWrite;
         public bool WasUnpinned => !pinned;
-        public bool IsCurrentlyUnpinned => !pinned && laterPin?.Invoke() != true;
+        public bool IsCurrentlyUnpinned => !pinned && laterPin?.Invoke() != true && unspecified?.Invoke() != true;
+        public bool IsCurrentlyUnpinnedOrUnspecified => !pinned && laterPin?.Invoke() != true && unavailable?.Invoke() != true;
         public bool IsStillSynced() => true;
         public bool TryGetAllocatedBytes(out long bytes) { bytes = 0; return true; }
         public void Dispose() { }
@@ -717,9 +744,9 @@ public sealed class ImportedCloudHydrationIntentTests
         }
         internal Task<long> CompareAsync(MeetingOutputRecord[] catalog, ImportedCloudHydrationExecution execution,
             Func<bool>? online = null, Action<string>? checkpoint = null, bool changedSource = false,
-            Func<bool>? pinned = null, Func<long>? free = null) =>
+            Func<bool>? pinned = null, Func<long>? free = null, Func<bool>? unspecified = null, Func<bool>? unavailable = null) =>
             ImportedWorkRetentionCleanup.TryReclaimAsync(Store, ImportManifest, Config, catalog, () => true, CancellationToken.None,
-                _ => true, _ => new FakeSource(execution.Record.SourceIdentity, execution.Record.SourceLastWriteUtcTicks + (changedSource ? 1 : 0), false, pinned),
+                _ => true, _ => new FakeSource(execution.Record.SourceIdentity, execution.Record.SourceLastWriteUtcTicks + (changedSource ? 1 : 0), false, pinned, unspecified, unavailable),
                 _ => false, checkpoint, _ => free?.Invoke() ?? long.MaxValue, execution, online ?? (() => true));
         internal async Task PrepareGateAsync()
         {
