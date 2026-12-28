@@ -10,6 +10,38 @@ namespace MeetingRecorder.Core.Tests;
 public sealed class PublishedPartialRecoveryMaintenanceTests
 {
     [Fact]
+    public async Task UnfinishedBoundedBatchResumesAfterOneMinute()
+    {
+        using var fixture = new Publication();
+        using var app = AppDataPaths.PushTestAppRoot(fixture.AppRoot);
+        await fixture.CreateAsync("two-parts");
+        var start = DateTimeOffset.UtcNow;
+        var budget = new FileInfo(fixture.StagedPart).Length;
+        Assert.True((await fixture.RunWithBudgetAtAsync(start, budget)).BytesReclaimed > 0);
+        Assert.False(File.Exists(fixture.StagedPart));
+        Assert.True(File.Exists(fixture.StagedSecondPart));
+        Assert.Equal(0, (await fixture.RunWithBudgetAtAsync(start.AddSeconds(30), budget)).BytesReclaimed);
+        Assert.True(File.Exists(fixture.StagedSecondPart));
+        Assert.True((await fixture.RunWithBudgetAtAsync(start.AddMinutes(1), budget)).BytesReclaimed > 0);
+        Assert.False(File.Exists(fixture.StagedSecondPart));
+        Assert.True(File.Exists(fixture.PlaybackSecondPart));
+    }
+
+    [Fact]
+    public async Task HoldAddedBetweenBatchesStillProtectsRemainingAudio()
+    {
+        using var fixture = new Publication();
+        using var app = AppDataPaths.PushTestAppRoot(fixture.AppRoot);
+        await fixture.CreateAsync("two-parts");
+        var start = DateTimeOffset.UtcNow;
+        var budget = new FileInfo(fixture.StagedPart).Length;
+        Assert.True((await fixture.RunWithBudgetAtAsync(start, budget)).BytesReclaimed > 0);
+        await File.WriteAllTextAsync(fixture.HoldPath, "keep");
+        Assert.Equal(0, (await fixture.RunWithBudgetAtAsync(start.AddMinutes(1), budget)).BytesReclaimed);
+        Assert.True(File.Exists(fixture.StagedSecondPart));
+    }
+
+    [Fact]
     public async Task UnchangedTerminalAssessmentIsRetriedAfterOneDayWithoutChangingAudio()
     {
         using var fixture = new Publication();
@@ -296,7 +328,10 @@ public sealed class PublishedPartialRecoveryMaintenanceTests
         };
         public string AppRoot => Path.Combine(_root, "app");
         public string StagedPart => Path.Combine(Stage, "parts", "part.wav");
+        public string StagedSecondPart => Path.Combine(Stage, "parts", "part2.wav");
+        public string HoldPath => Path.Combine(Session, "keep-audio");
         public string PlaybackPart { get; private set; } = null!;
+        public string PlaybackSecondPart { get; private set; } = null!;
         public string Markdown { get; private set; } = null!;
         public string Json { get; private set; } = null!;
         public string CreatePendingMutation(bool unrelated = false)
@@ -322,8 +357,13 @@ public sealed class PublishedPartialRecoveryMaintenanceTests
         public async Task CreateAsync(string condition)
         {
             _store = new SessionManifestStore(new ArtifactPathBuilder());
+            var parts = new List<PartialAudioRecoveryPart>
+            {
+                new("microphone", 0, "part.wav", TimeSpan.Zero, TimeSpan.FromSeconds(1)),
+            };
+            if (condition == "two-parts") parts.Add(new("microphone", 1, "part2.wav", TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(2)));
             var coverage = new PartialAudioRecoveryInfo(
-                [new PartialAudioRecoveryPart("microphone", 0, "part.wav", TimeSpan.Zero, TimeSpan.FromSeconds(1))],
+                parts,
                 [new PartialAudioRecoveryGap("microphone", 1, null, null)]);
             var manifest = new MeetingSessionManifest
             {
@@ -337,19 +377,23 @@ public sealed class PublishedPartialRecoveryMaintenanceTests
             var stem = _store.PathBuilder.BuildFileStem(manifest.Platform, manifest.StartedAtUtc, manifest.DetectedTitle);
             var audio = Path.Combine(config.AudioOutputDir, stem + ".wav");
             PlaybackPart = Path.Combine(config.AudioOutputDir, stem + " recovered portions", "part.wav");
+            PlaybackSecondPart = Path.Combine(config.AudioOutputDir, stem + " recovered portions", "part2.wav");
             Markdown = Path.Combine(config.TranscriptOutputDir, stem + ".md");
             var sidecars = ArtifactPathBuilder.BuildTranscriptSidecarRoot(config.TranscriptOutputDir);
             Json = Path.Combine(sidecars, stem + ".json");
             var ready = Path.Combine(sidecars, stem + ".ready");
             var stageAudio = Path.Combine(Stage, "audio", stem + ".wav");
-            var destinations = new[] { audio, PlaybackPart, Markdown, Json, ready };
-            var sources = new[] { stageAudio, StagedPart, Path.Combine(Stage, "transcript.md"),
-                Path.Combine(Stage, "transcript.json"), Path.Combine(Stage, "transcript.ready") };
+            var destinations = new List<string> { audio, PlaybackPart };
+            var sources = new List<string> { stageAudio, StagedPart };
+            if (condition == "two-parts") { destinations.Add(PlaybackSecondPart); sources.Add(StagedSecondPart); }
+            destinations.AddRange([Markdown, Json, ready]);
+            sources.AddRange([Path.Combine(Stage, "transcript.md"), Path.Combine(Stage, "transcript.json"), Path.Combine(Stage, "transcript.ready")]);
             foreach (var path in destinations.Concat(sources))
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
             WriteWave(audio, 100);
             WriteWave(StagedPart, 500);
             WriteWave(PlaybackPart, condition == "different" ? (short)501 : (short)500);
+            if (condition == "two-parts") { WriteWave(StagedSecondPart, 600); WriteWave(PlaybackSecondPart, 600); }
             await File.WriteAllTextAsync(Markdown, "- Session ID: session\n\nEdited transcript text");
             await File.WriteAllTextAsync(Json, JsonSerializer.Serialize(new
             {
@@ -357,13 +401,13 @@ public sealed class PublishedPartialRecoveryMaintenanceTests
                 partialAudioRecovery = coverage,
             }));
             await File.WriteAllTextAsync(ready, "ready");
-            foreach (var (destination, source) in destinations.Skip(2).Zip(sources.Skip(2)))
+            foreach (var (destination, source) in destinations.TakeLast(3).Zip(sources.TakeLast(3)))
                 File.Copy(destination, source);
             var items = sources.Zip(destinations, (source, destination) => new
             {
                 Source = source,
                 Destination = destination,
-                Hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(source == StagedPart ? source : destination))),
+                Hash = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(source == StagedPart || source == StagedSecondPart ? source : destination))),
             }).ToArray();
             await File.WriteAllTextAsync(Receipt, JsonSerializer.Serialize(new
             {
@@ -378,6 +422,10 @@ public sealed class PublishedPartialRecoveryMaintenanceTests
 
         public Task<PublishedSessionWorkCleanupResult> RunAtAsync(DateTimeOffset now) => PublishedPartialRecoveryMaintenance.RunAsync(
             _store, Manifest, Config, () => true, CancellationToken.None, (_, _) => true, externalWorkerRunning: () => false, utcNow: () => now);
+
+        public Task<PublishedSessionWorkCleanupResult> RunWithBudgetAtAsync(DateTimeOffset now, long budget) => PublishedPartialRecoveryMaintenance.RunAsync(
+            _store, Manifest, Config, () => true, CancellationToken.None, (_, _) => true, externalWorkerRunning: () => false,
+            utcNow: () => now, maximumAudioBytesForTesting: budget);
 
         public async Task<DateTimeOffset> AssessedAtAsync()
         {

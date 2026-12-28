@@ -41,8 +41,11 @@ internal static class PublishedPartialRecoveryMaintenance
         Func<string, string, Action, CancellationToken, Task<ICloudComparisonLease?>>? acquireCloudProof = null,
         Func<CloudHydrationIntent.Record, CancellationToken, Task<CloudHydrationIntent.RestoreDecision>>? restoreCloudIntent = null,
         Func<bool>? externalWorkerRunning = null,
-        Func<DateTimeOffset>? utcNow = null)
+        Func<DateTimeOffset>? utcNow = null,
+        long? maximumAudioBytesForTesting = null)
     {
+        var maximumAudioBytes = maximumAudioBytesForTesting ?? MaxAudioBytesPerPass;
+        if (maximumAudioBytes <= 0) throw new ArgumentOutOfRangeException(nameof(maximumAudioBytesForTesting));
         var workerRunning = externalWorkerRunning ?? HasWorkerProcess;
         if (!mayContinue() || workerRunning() || !MeetingRecoverySourceInspector.InputsWithinRoots([manifestPath], [config.WorkDir]) ||
             !CloudFileStorageOptimizer.IsLocalContentReadable(manifestPath))
@@ -99,7 +102,8 @@ internal static class PublishedPartialRecoveryMaintenance
             previous.CheckedAtUtc <= now && now - previous.CheckedAtUtc < TerminalReassessmentInterval)
             return PublishedSessionWorkCleanupResult.Empty;
         if (!pendingCloudRestore && previous is { Version: AssessmentVersion, Outcome: Outcome.WaitingForLocalCopy } &&
-            previous.Evidence == fingerprint && previous.CheckedAtUtc <= now && now - previous.CheckedAtUtc < TimeSpan.FromMinutes(30))
+            previous.Evidence == fingerprint && previous.CheckedAtUtc <= now &&
+            now - previous.CheckedAtUtc < TimeSpan.FromMinutes(previous.NextItem > 0 && previous.NextItem < items.Length - 3 ? 1 : 30))
             return PublishedSessionWorkCleanupResult.Empty;
 
         void CheckIdle()
@@ -201,12 +205,12 @@ internal static class PublishedPartialRecoveryMaintenance
                 continue;
             }
             var length = new FileInfo(item.Source).Length;
-            if (length > MaxAudioBytesPerPass)
+            if (length > maximumAudioBytes)
             {
                 missingPlayback |= !destExists;
                 continue;
             }
-            if (examined + length > MaxAudioBytesPerPass)
+            if (examined + length > maximumAudioBytes)
             {
                 moreWork = true;
                 nextItem = index;

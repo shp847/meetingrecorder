@@ -348,6 +348,8 @@ At each idle opportunity, published-audio retention gets a turn before another c
 
 For an incomplete split recovery with a matching session manifest and verified transcript, retention can request local eviction of synced playback on the same schedule. Its cloud copy remains protected while the recovery has gaps. Holds and mismatched recovery coverage prevent that request.
 
+Idle maintenance resumes an unfinished, bounded batch of proven duplicate recovery audio at the next eligible opportunity after one minute. It still checks the transcript, retained copy, and any holds before reclaiming each file; copies awaiting cloud availability keep the longer retry interval.
+
 Eligible recordings blocked by disk space, the known missing-RIFF-header error, or the known partial-transcript timing error can retry during idle time using checkpointed audio parts. Recovery verifies its inputs and available space, preserves existing meeting files, and resumes completed parts after an interruption. A recording with missing or uncorroborated timing is labeled incomplete. Unknown manifest data or earlier unowned recovery work is kept for review rather than overwritten; an empty old recovery folder is left in place and does not block a retry.
 
 If a tiny final capture file belongs to a malformed group just after the recorded end, the app keeps that file and marks the track timing uncertain instead of assigning the file a guessed time. Larger or otherwise inconsistent groups wait for review.
